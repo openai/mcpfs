@@ -49,7 +49,7 @@ fn infer(schema: &Value, root: &Value, budget: &mut usize, work: &mut Work) -> O
     let direct = infer_direct(schema, root, budget, work);
     let conjuncts = schema["allOf"].as_array().map_or(&[][..], Vec::as_slice);
     work.charge(conjuncts.len())?;
-    agreed_type(
+    intersect_types(
         direct.into_iter().chain(
             conjuncts
                 .iter()
@@ -97,9 +97,19 @@ fn infer_direct(
     (!types.is_empty()).then(|| types.into_iter().collect::<Vec<_>>().join("|"))
 }
 
-fn agreed_type(mut hints: impl Iterator<Item = String>) -> Option<String> {
+fn intersect_types(mut hints: impl Iterator<Item = String>) -> Option<String> {
     let first = hints.next()?;
-    hints.all(|hint| hint == first).then_some(first)
+    let mut compatible = first.split('|').map(str::to_owned).collect::<BTreeSet<_>>();
+    for hint in hints {
+        let next = hint.split('|').collect::<BTreeSet<_>>();
+        let integers_overlap = (compatible.contains("integer") && next.contains("number"))
+            || (compatible.contains("number") && next.contains("integer"));
+        compatible.retain(|kind| next.contains(kind.as_str()));
+        if integers_overlap {
+            compatible.insert("integer".into());
+        }
+    }
+    (!compatible.is_empty()).then(|| compatible.into_iter().collect::<Vec<_>>().join("|"))
 }
 
 // Constraints in an allOf apply unconditionally. Leave alternatives, references
@@ -156,13 +166,15 @@ fn is_composed(schema: &Value) -> bool {
 }
 
 fn option_type(specs: &[&Value], root: &Value, composed: bool, work: &mut Work) -> String {
-    agreed_type(specs.iter().filter_map(|spec| type_hint(spec, root, work))).unwrap_or_else(|| {
-        if composed || specs.iter().any(|spec| is_composed(spec)) {
-            "json-only".into()
-        } else {
-            "auto".into()
-        }
-    })
+    intersect_types(specs.iter().filter_map(|spec| type_hint(spec, root, work))).unwrap_or_else(
+        || {
+            if composed || specs.iter().any(|spec| is_composed(spec)) {
+                "json-only".into()
+            } else {
+                "auto".into()
+            }
+        },
+    )
 }
 
 pub(super) struct Options<'a> {

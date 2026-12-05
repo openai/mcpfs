@@ -320,6 +320,22 @@ fn composed_schemas_share_types_and_required_names_between_help_and_flags() {
 }
 
 #[test]
+fn named_options_intersect_compatible_all_of_types() {
+    let mut desc = descriptor();
+    desc["inputSchema"] = json!({
+        "type": "object",
+        "properties": {
+            "count": {"allOf": [{"type": ["integer", "string"]}, {"type": "number"}]}
+        }
+    });
+    assert_eq!(
+        arguments(&desc, &["--count=5"]).unwrap(),
+        json!({"count": 5})
+    );
+    assert!(arguments(&desc, &["--count=5.5"]).is_err());
+}
+
+#[test]
 fn omitted_helper_input_defaults_to_an_empty_object() {
     assert_eq!(input(&[]).unwrap(), b"{}");
 }
