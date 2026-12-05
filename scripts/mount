@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
+usage() {
+    echo 'usage: mount SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]'
+    echo '       mount MOUNTPOINT --server NAME URI [OPTIONS...] [--server NAME URI ...]'
+}
+if (( $# == 1 )) && [[ $1 == --help || $1 == -h ]]; then
+    usage
+    exit 0
+fi
 if (( $# < 2 )); then
-  echo 'usage: mount SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]' >&2
-  echo '       mount MOUNTPOINT --server NAME URI [OPTIONS...] [--server NAME URI ...]' >&2
-  exit 2
+    usage >&2
+    exit 2
 fi
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 if [[ $2 == --server ]]; then
