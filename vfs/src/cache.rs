@@ -96,6 +96,33 @@ impl State {
     }
 }
 
+struct PendingRead<'a> {
+    state: &'a Mutex<State>,
+    resource: &'a Resource,
+    slot: Option<Arc<OnceCell<Data>>>,
+}
+
+impl Drop for PendingRead<'_> {
+    fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        // A waiter can retry a failed or cancelled load using the same slot.
+        // Remove it when only the map and this reader hold a reference.
+        if Arc::strong_count(&slot) == 2
+            && state
+                .pending
+                .get(self.resource)
+                .is_some_and(|pending| Arc::ptr_eq(pending, &slot))
+        {
+            state.pending.remove(self.resource);
+        }
+        // Serialize the reference drop with the other readers' last-reader checks.
+        drop(slot);
+    }
+}
+
 /// Private to a server session. Aliases with the same integrity requirements share reads.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Cache {
@@ -175,21 +202,25 @@ impl Cache {
                 slot
             }
         };
+        let mut pending = PendingRead {
+            state: &self.state,
+            resource,
+            slot: Some(slot),
+        };
+        let slot = pending.slot.as_ref().unwrap();
         let result = slot.get_or_try_init(|| load).await.cloned();
-        let mut state = self.state.lock().unwrap();
-        // A write or notification can detach this fetch. On error, keep a
-        // shared slot until a waiting reader has had a chance to refill it.
-        // The table and this caller own the last two references.
-        if state
-            .pending
-            .get(resource)
-            .is_some_and(|p| Arc::ptr_eq(p, &slot))
-            && (result.is_ok() || Arc::strong_count(&slot) == 2)
-        {
-            let (resource, _) = state.pending.remove_entry(resource).unwrap();
-            if let Ok(data) = &result {
+        if let Ok(data) = &result {
+            let mut state = self.state.lock().unwrap();
+            // Invalidation can detach this fetch while it is in flight.
+            if state
+                .pending
+                .get(resource)
+                .is_some_and(|entry| Arc::ptr_eq(entry, slot))
+            {
+                let (resource, _) = state.pending.remove_entry(resource).unwrap();
                 state.insert(resource, data, Instant::now());
             }
+            drop(pending.slot.take());
         }
         result
     }

@@ -40,6 +40,70 @@ async fn waiter_can_fill_cache_after_an_inflight_error() {
 }
 
 #[tokio::test]
+async fn cancelling_the_last_reader_detaches_its_pending_slot() {
+    let cache = Cache::default();
+    let item = resource(1);
+    let (start, started) = oneshot::channel();
+    let request = {
+        let cache = cache.clone();
+        let item = item.clone();
+        tokio::spawn(async move {
+            cache
+                .get(&item, async {
+                    start.send(()).unwrap();
+                    std::future::pending().await
+                })
+                .await
+        })
+    };
+    started.await.unwrap();
+    assert!(cache.state.lock().unwrap().pending.contains_key(&item));
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert!(cache.state.lock().unwrap().pending.is_empty());
+    let retried = cache
+        .get(&item, async { Ok(data(b"retried")) })
+        .await
+        .unwrap();
+    assert_eq!(&*retried.bytes, b"retried");
+}
+
+#[tokio::test]
+async fn waiting_reader_can_finish_after_the_initial_reader_is_cancelled() {
+    let cache = Cache::default();
+    let item = resource(1);
+    let (start, started) = oneshot::channel();
+    let request = {
+        let cache = cache.clone();
+        let item = item.clone();
+        tokio::spawn(async move {
+            cache
+                .get(&item, async {
+                    start.send(()).unwrap();
+                    std::future::pending().await
+                })
+                .await
+        })
+    };
+    started.await.unwrap();
+    let mut waiter = std::pin::pin!(cache.get(&item, async { Ok(data(b"waiter")) }));
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(waiter.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert!(cache.state.lock().unwrap().pending.contains_key(&item));
+    let filled = waiter.await.unwrap();
+    let hit = cache
+        .get(&item, async { anyhow::bail!("unexpected miss") })
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&filled.bytes, &hit.bytes));
+}
+
+#[tokio::test]
 async fn uri_invalidation_detaches_pending_reads_and_preserves_unrelated_entries() {
     let cache = Cache::default();
     let plain = resource(1);
