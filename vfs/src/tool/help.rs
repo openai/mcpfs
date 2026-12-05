@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 
+use percent_encoding::percent_decode_str;
 use serde_json::Value;
 
 use crate::tree::component;
@@ -73,7 +74,8 @@ fn infer_direct(
         _ => {
             if let Some(pointer) = schema["$ref"].as_str().and_then(|s| s.strip_prefix('#')) {
                 work.charge(pointer.len())?;
-                return infer(root.pointer(pointer)?, root, budget, work);
+                let pointer = percent_decode_str(pointer).decode_utf8().ok()?;
+                return infer(root.pointer(&pointer)?, root, budget, work);
             }
             if let Some(choices) = schema["oneOf"]
                 .as_array()

@@ -745,6 +745,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "futures",
+ "percent-encoding",
  "reqwest",
  "rmcp",
  "serde_json",

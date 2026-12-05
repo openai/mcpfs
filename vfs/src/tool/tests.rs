@@ -259,6 +259,22 @@ fn recursive_references_require_explicit_json() {
 }
 
 #[test]
+fn local_schema_references_decode_percent_escaped_fragments() {
+    let mut desc = descriptor();
+    desc["inputSchema"] = json!({
+        "type": "object",
+        "$defs": {"display label": {"type": "string"}},
+        "properties": {
+            "label": {"$ref": "#/$defs/display%20label"}
+        }
+    });
+    assert_eq!(
+        arguments(&desc, &["--label=001"]).unwrap(),
+        json!({"label": "001"})
+    );
+}
+
+#[test]
 fn extra_properties_use_their_declared_type_when_unambiguous() {
     let mut desc = json!({"name":"example", "inputSchema":{
         "type":"object", "additionalProperties":{"type":"string"}
