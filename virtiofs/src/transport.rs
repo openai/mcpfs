@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 use fuse_backend_rs::abi::fuse_abi::{
-    BatchForgetIn, ForgetOne, InHeader, IoctlIn, IoctlOut, Opcode, OpenIn, OpenOut, OutHeader,
+    BatchForgetIn, ForgetOne, InHeader, IoctlFlags, IoctlIn, IoctlOut, Opcode, OpenIn, OpenOut,
+    OutHeader,
 };
 use fuse_backend_rs::api::filesystem::FileSystem;
 use fuse_backend_rs::api::server::{MAX_BUFFER_SIZE, Server};
@@ -33,6 +34,10 @@ const QUEUES: usize = 2;
 const QUEUE_SIZE: usize = 1024;
 const IN_FLIGHT_OPENS: usize = 8;
 const IN_FLIGHT_CALLS: usize = 8;
+// The tool ioctl frames have fixed-width fields and carry no guest pointers.
+const IOCTL_ABI_FLAGS: IoctlFlags = IoctlFlags::IOCTL_COMPAT
+    .union(IoctlFlags::IOCTL_32BIT)
+    .union(IoctlFlags::IOCTL_COMPAT_X32);
 // Match the Linux fuse-backend decoder's maximum payload plus its header allowance.
 const MAX_REQUEST_BYTES: usize = MAX_BUFFER_SIZE as usize + 4096;
 type Memory = GuestMemoryAtomic<GuestMemoryMmap>;
@@ -232,7 +237,7 @@ impl Backend {
             let request: IoctlIn = body.read_obj()?;
             let in_size = request.in_size as usize;
             let out_size = request.out_size as usize;
-            if request.flags != 0
+            if request.flags & !IOCTL_ABI_FLAGS.bits() != 0
                 || in_size > FRAME
                 || out_size > FRAME
                 || len != size_of::<InHeader>() + size_of::<IoctlIn>() + in_size

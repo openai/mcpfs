@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use fuse_backend_rs::abi::fuse_abi::{
     AttrOut, Dirent, EntryOut, GETATTR_FH, GetattrIn, GetxattrIn, InHeader, InitIn, InitOut,
-    IoctlIn, IoctlOut, Opcode, OpenIn, OpenOut, OutHeader, ReadIn, ReleaseIn, SetattrIn,
+    IoctlFlags, IoctlIn, IoctlOut, Opcode, OpenIn, OpenOut, OutHeader, ReadIn, ReleaseIn,
+    SetattrIn,
 };
 use mcpfs_ioctl::{APPEND, FRAME, NEXT, RUN, RUN_SUCCEEDED};
 use vhost::vhost_user::message::{
@@ -592,11 +593,17 @@ fn virtiofs_serves_mcp_over_vhost_user() -> Result<()> {
         ..Default::default()
     };
     let mut held = vec![None];
+    // This is the flag combination Linux sets for an x32 tool helper.
+    let compat_run = IoctlIn {
+        flags: (IoctlFlags::IOCTL_COMPAT | IoctlFlags::IOCTL_32BIT | IoctlFlags::IOCTL_COMPAT_X32)
+            .bits(),
+        ..run
+    };
     held.push(Some(guest.submit(
         1,
         Opcode::Ioctl,
         tool.nodeid,
-        run.as_slice(),
+        compat_run.as_slice(),
     )?));
     for slot in 2..=8 {
         let handle = guest.open(Opcode::Open, tool.nodeid)?;
