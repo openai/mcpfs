@@ -31,13 +31,17 @@ fn write_row(
     let mut description = attr(entry, DESCRIPTION);
     let mut displayed = path.rsplit('/').next().unwrap_or(path);
     let frontmatter;
+    let mut resource_uri = None;
     match namespace {
         "tools" if name.is_none() => return Ok(()),
         "resources" => {
             let Some(uri) = uri else {
                 return Ok(());
             };
-            name = name.or(Some(uri));
+            if name == Some(uri) {
+                name = None;
+            }
+            resource_uri = Some(uri);
         }
         "skills" => {
             let Some(skill_root) = uri.and_then(|uri| uri.strip_suffix("/SKILL.md")) else {
@@ -59,7 +63,8 @@ fn write_row(
         }
         _ => {}
     }
-    let extra = [name.filter(|name| *name != displayed), description];
+    let extra =
+        [name, resource_uri, description].map(|text| text.filter(|text| *text != displayed));
     // Bound the temporary lowercase strings as well as the serialized index.
     let source_bytes = displayed.len() + extra.iter().flatten().map(|v| v.len()).sum::<usize>();
     ensure!(
@@ -174,4 +179,37 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
     }
     out.flush()?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::{Paths, add_resource};
+    use serde_json::json;
+
+    #[test]
+    fn named_resource_keeps_its_uri_searchable_after_prefix_relocation() {
+        let uri = "notes://team/weekly-plan";
+        let child = "notes://team/weekly-plan/draft";
+        let mut paths = Paths::for_mount(1, false).unwrap().pop().unwrap();
+        add_resource(
+            &mut paths,
+            uri,
+            Entry::resource(uri, &json!({"name": "Meeting Agenda"})),
+        )
+        .unwrap();
+        add_resource(&mut paths, child, Entry::resource(child, &Value::Null)).unwrap();
+        let tree = Tree::build(paths).unwrap();
+        let index = script(Path::new("mcpfs"), &tree, &CatalogBudget::default()).unwrap();
+        let row = std::str::from_utf8(&index)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.strip_prefix('#'))
+            .filter(|line| line.starts_with('['))
+            .map(|line| serde_json::from_str::<(String, String)>(line).unwrap())
+            .find(|(path, _)| path == "resources/notes/team/weekly-plan/~value")
+            .expect("relocated resource is indexed");
+        assert!(row.1.contains(uri));
+        assert!(row.1.contains("meeting agenda"));
+    }
 }
