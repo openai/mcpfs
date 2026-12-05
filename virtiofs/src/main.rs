@@ -130,16 +130,18 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
     // SAFETY: these getters take no arguments and always succeed.
     let (mut uid, mut gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let mut mount_args = rest;
-    while let [flag, value, rest @ ..] = mount_args {
+    while let [flag, args @ ..] = mount_args {
         let id = match flag.to_str() {
             Some("--uid") => &mut uid,
             Some("--gid") => &mut gid,
             _ => break,
         };
+        let error = || format!("{} requires a numeric ID", flag.to_string_lossy());
+        let (value, rest) = args.split_first().with_context(error)?;
         *id = value
             .to_str()
             .and_then(|value| value.parse().ok())
-            .with_context(|| format!("{} requires a numeric ID", flag.to_string_lossy()))?;
+            .with_context(error)?;
         mount_args = rest;
     }
     let (socket, servers) = parse_mount(mount_args)?;
