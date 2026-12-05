@@ -45,11 +45,13 @@ fn mount(args: &[OsString]) -> Result<bool> {
 fn run() -> Result<bool> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
-        [op, rest @ ..] if op == "mount" => mount(rest),
-        [flag] if flag == "--help" || flag == "-h" => {
+        [flag] | [_, flag]
+            if (flag == "--help" || flag == "-h") && (args.len() == 1 || args[0] == "mount") =>
+        {
             println!("{USAGE}");
             Ok(true)
         }
+        [op, rest @ ..] if op == "mount" => mount(rest),
         _ => mcpfs::run_helper(&args),
     }
 }
