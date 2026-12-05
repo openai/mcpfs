@@ -354,6 +354,27 @@ fn malformed_options_cannot_turn_into_another_argument() {
 }
 
 #[test]
+fn root_reference_exposes_its_named_properties() {
+    let mut desc = descriptor();
+    desc["inputSchema"] = json!({
+        "$ref": "#/$defs/Arguments",
+        "$defs": {
+            "Arguments": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"]
+            }
+        }
+    });
+    assert_eq!(
+        arguments(&desc, &["--name=001"]).unwrap(),
+        json!({"name": "001"})
+    );
+    let help = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
+    assert!(help.contains("--name (required)  string"));
+}
+
+#[test]
 fn help_limit_counts_shell_comment_bytes_and_retains_named_options() {
     let mut desc = descriptor();
     desc["description"] = json!("Choose café.\n\nChoose a size.");

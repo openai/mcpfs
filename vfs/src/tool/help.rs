@@ -102,10 +102,21 @@ fn agreed_type(mut hints: impl Iterator<Item = String>) -> Option<String> {
     hints.all(|hint| hint == first).then_some(first)
 }
 
-// Constraints in an allOf apply unconditionally. Leave alternatives, references
-// at the object level, and pattern matching to the server.
-fn clauses<'a>(schema: &'a Value, work: &mut Work) -> Option<Vec<&'a Value>> {
+// A root reference and allOf apply unconditionally. Leave alternatives and pattern
+// matching to the server. Resolve only a direct, same-document root reference here.
+fn clauses<'a>(schema: &'a Value, root: &'a Value, work: &mut Work) -> Option<Vec<&'a Value>> {
     let mut clauses = vec![schema];
+    if std::ptr::eq(schema, root)
+        && let Some(pointer) = schema["$ref"].as_str().and_then(|r| r.strip_prefix('#'))
+    {
+        work.charge(pointer.len())?;
+        if let Some(target) = root.pointer(pointer)
+            && !std::ptr::eq(target, root)
+        {
+            work.charge(1)?;
+            clauses.push(target);
+        }
+    }
     let mut index = 0;
     while let Some(schema) = clauses.get(index) {
         if let Some(children) = schema["allOf"].as_array() {
@@ -174,7 +185,7 @@ pub(super) fn option_types(schema: &Value, limit: usize) -> Option<Options<'_>> 
     let mut work = Work(Some(limit));
     let composed = is_composed(schema);
     let mut fields = BTreeMap::new();
-    for (name, specs) in properties(&clauses(schema, &mut work)?, &mut work)? {
+    for (name, specs) in properties(&clauses(schema, schema, &mut work)?, &mut work)? {
         let hint = option_type(&specs, schema, composed, &mut work);
         work.0?;
         fields.insert(name, hint);
@@ -349,7 +360,7 @@ fn schema(
         line(out, indent, description)?;
     }
     work.0.ok_or(fmt::Error)?;
-    let clauses = clauses(value, work).ok_or(fmt::Error)?;
+    let clauses = clauses(value, root, work).ok_or(fmt::Error)?;
     let properties = properties(&clauses, work).ok_or(fmt::Error)?;
     let required: BTreeSet<_> = clauses
         .iter()
