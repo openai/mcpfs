@@ -388,7 +388,8 @@ async fn list(
         );
         let next = match page.get_mut("nextCursor").map(Value::take) {
             Some(Value::String(cursor)) => Some(cursor),
-            _ => None,
+            None | Some(Value::Null) => None,
+            Some(_) => bail!("{method} returned a non-string nextCursor"),
         };
         budget
             .charge_page(&batch, next.as_ref())
@@ -867,6 +868,26 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("catalog exceeds mount byte limit"));
+        service.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn skills_discovery_rejects_a_non_string_continuation() {
+        let command = server_command("--invalid-skills-cursor");
+        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let error = list(
+            service.peer(),
+            "skills/list",
+            "skills",
+            None,
+            &CatalogBudget::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "skills/list returned a non-string nextCursor"
+        );
         service.cancel().await.unwrap();
     }
 

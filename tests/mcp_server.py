@@ -142,7 +142,7 @@ def dispatch(method, params):
                 **CACHE,
                 **EXTENSION_META,
                 "skills": [skill(SKILL, [SKILL, "skill://org/demo/ref/a.txt"])],
-                "nextCursor": "s2",
+                "nextCursor": 2 if "--invalid-skills-cursor" in sys.argv else "s2",
             }
         assert params["cursor"] == "s2"
         dynamic = {
