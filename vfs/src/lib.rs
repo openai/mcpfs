@@ -190,6 +190,14 @@ struct Backend {
     cache: Cache,
 }
 
+struct InvalidateAfterTool<'a>(&'a Cache);
+
+impl Drop for InvalidateAfterTool<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// A frozen MCP namespace with live clients, cached resource reads and open handles.
 pub struct Vfs {
     tree: Tree,
@@ -495,9 +503,9 @@ impl Vfs {
             return Err(FsError::NotTool);
         };
         let backend = &self.backends[node.server];
+        // A failed or cancelled invocation may still have changed remote state.
+        let _invalidate = InvalidateAfterTool(&backend.cache);
         let result = mcp::call(&backend.client, &tool.name, arguments).await;
-        // A failed tool call may also have changed remote state.
-        backend.cache.clear();
         Ok(result.unwrap_or_else(|error| ToolOutput {
             bytes: serde_json::to_vec(&json!({"error": {"message": error.to_string()}})).unwrap(),
             status: ToolStatus::Error,
