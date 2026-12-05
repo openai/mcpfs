@@ -147,6 +147,19 @@ fn empty_parameters_are_distinct_from_constraints_without_named_properties() {
 }
 
 #[test]
+fn synopsis_shows_named_input_for_an_optional_argument_object() {
+    let mut desc = descriptor();
+    desc["inputSchema"] = json!({"type": "object"});
+    let help = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
+    assert!(help.contains("choose [--pretty]\n"));
+    assert!(help.contains("choose [--pretty] TOOL_OPTIONS"));
+    assert_eq!(
+        arguments(&desc, &["--label=meeting"]).unwrap(),
+        json!({"label": "meeting"})
+    );
+}
+
+#[test]
 fn script_starts_with_readable_metadata_comments() {
     let desc = descriptor();
     let source = String::from_utf8(script(Path::new("/driver"), "choose", &desc)).unwrap();
