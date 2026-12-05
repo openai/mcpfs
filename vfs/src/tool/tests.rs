@@ -241,6 +241,21 @@ fn named_options_preserve_types_delimiters_and_literal_values() {
 }
 
 #[test]
+fn an_empty_object_can_satisfy_optional_extra_fields_and_zero_minimum() {
+    for schema in [
+        json!({"type": "object", "additionalProperties": {"type": "string"}}),
+        json!({"type": "object", "minProperties": 0, "maxProperties": 3}),
+    ] {
+        let mut desc = descriptor();
+        desc["inputSchema"] = schema;
+        let output = shell(&desc, &[]);
+        assert!(output.status.success());
+        let words = String::from_utf8(output.stdout).unwrap();
+        assert!(words.ends_with("--stdin-or-empty\0"), "{words:?}");
+    }
+}
+
+#[test]
 fn recursive_references_require_explicit_json() {
     let desc = json!({"name":"example", "inputSchema":{
         "type":"object", "$defs":{"loop":{"$ref":"#/$defs/loop"}},
