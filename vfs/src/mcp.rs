@@ -40,7 +40,7 @@ use crate::{ToolOutput, ToolStatus};
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(5);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MIME_XATTR_BYTES: usize = 64 * 1024;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) type Client = Peer<RoleClient>;
@@ -721,16 +721,14 @@ async fn request(
 }
 
 /// Return original bytes for a single resource, or lossless JSON for a multipart reply.
-pub(crate) async fn read(client: &Client, resource: &Resource) -> Result<Data> {
+pub(crate) async fn read(client: &Client, resource: &Resource, deadline: Duration) -> Result<Data> {
     let fetched = FetchTime::now();
     // The mount owns the TTL and invalidation. Refilling from the SDK's separate
     // response cache would restart a TTL on bytes fetched before a write.
     let message = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
         ReadResourceRequestParams::new(resource.uri.as_str()),
     ));
-    let ServerResult::ReadResourceResult(result) =
-        request(client, message, REQUEST_TIMEOUT).await?
-    else {
+    let ServerResult::ReadResourceResult(result) = request(client, message, deadline).await? else {
         bail!("expected a resources/read result")
     };
     let resource = resource.clone();
@@ -796,11 +794,11 @@ pub(crate) async fn call(
     client: &Client,
     name: &str,
     args: Map<String, Value>,
+    deadline: Duration,
 ) -> Result<ToolOutput> {
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-    let ServerResult::CallToolResult(result) = request(client, message, REQUEST_TIMEOUT).await?
-    else {
+    let ServerResult::CallToolResult(result) = request(client, message, deadline).await? else {
         return Err(ServiceError::UnexpectedResponse.into());
     };
     tokio::task::spawn_blocking(move || {
@@ -900,11 +898,35 @@ mod tests {
                 .await
                 .unwrap();
             assert!(tree.node(ROOT).unwrap().child("tools").is_some());
-            let result = call(service.peer(), "do_stuff", Map::new()).await.unwrap();
+            let result = call(service.peer(), "do_stuff", Map::new(), REQUEST_TIMEOUT)
+                .await
+                .unwrap();
             assert_eq!(result.status, ToolStatus::Json);
             assert_eq!(result.bytes, b"{}");
             service.cancel().await.unwrap();
         });
+    }
+
+    #[tokio::test]
+    async fn tool_calls_use_the_supplied_deadline() {
+        let service = connect("stdio://", &server_command("--modern"), None, &[])
+            .await
+            .unwrap();
+        let sleep =
+            |seconds: Duration| Map::from_iter([("seconds".into(), seconds.as_secs_f64().into())]);
+        let short = Duration::from_millis(200);
+        let Err(error) = call(service.peer(), "sleep", sleep(short * 2), short).await else {
+            panic!("expected the tool call to time out");
+        };
+        assert!(
+            matches!(error.downcast_ref::<ServiceError>(), Some(ServiceError::Timeout { timeout }) if *timeout == short)
+        );
+        let slow = REQUEST_TIMEOUT + Duration::from_secs(1);
+        let result = call(service.peer(), "sleep", sleep(slow), slow * 2)
+            .await
+            .unwrap();
+        assert_eq!(result.status, ToolStatus::Json);
+        service.cancel().await.unwrap();
     }
 
     #[tokio::test]
@@ -981,7 +1003,10 @@ mod tests {
                 .unwrap();
             let client = service.peer();
             let stalled = timeout(Duration::from_secs(10), lines.next_line());
-            let (result, marker) = tokio::join!(call(client, "do_stuff", Map::new()), stalled);
+            let (result, marker) = tokio::join!(
+                call(client, "do_stuff", Map::new(), REQUEST_TIMEOUT),
+                stalled
+            );
             assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
             let Err(error) = result else {
                 panic!("expected the tool call to time out");
@@ -991,7 +1016,9 @@ mod tests {
             );
 
             // The fixture is still holding the first POST before its headers.
-            let result = call(client, "lookup", Map::new()).await.unwrap();
+            let result = call(client, "lookup", Map::new(), REQUEST_TIMEOUT)
+                .await
+                .unwrap();
             assert_eq!(result.bytes, b"{}");
             service.cancel().await.unwrap();
         });
@@ -1103,7 +1130,7 @@ mod tests {
                     panic!("expected a skill file");
                 };
                 assert!(
-                    read(client, resource)
+                    read(client, resource, REQUEST_TIMEOUT)
                         .await
                         .unwrap_err()
                         .to_string()
@@ -1205,7 +1232,7 @@ mod tests {
                 let Kind::Resource(resource) = &node.entry.kind else {
                     panic!("expected a skill file")
                 };
-                let data = read(service.peer(), resource).await;
+                let data = read(service.peer(), resource, REQUEST_TIMEOUT).await;
                 if mode == "--corrupt" {
                     assert!(data.err().unwrap().to_string().contains("digest mismatch"));
                 } else {

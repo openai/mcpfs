@@ -252,6 +252,8 @@ def dispatch(method, params):
         if name == "rpc_error":
             raise KeyError("tool rpc error")
         arguments = params["arguments"]
+        if name == "sleep":
+            time.sleep(arguments["seconds"])
         if name == "result_format":
             return {"resultType": "complete", **RESULTS[arguments["value"]]}
         text = f"{FIXTURE_NAME}:{name}" if FIXTURE_NAME else name

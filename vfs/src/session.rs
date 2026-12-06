@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
@@ -16,6 +17,7 @@ pub struct Server {
     uri: String,
     resources: Vec<String>,
     token_env: Option<String>,
+    request_timeout: Option<Duration>,
     command: Vec<OsString>,
 }
 
@@ -28,6 +30,7 @@ impl Server {
             uri,
             resources: Vec::new(),
             token_env: None,
+            request_timeout: None,
             command: Vec::new(),
         };
         while !options.is_empty() {
@@ -55,6 +58,19 @@ impl Server {
                     server.token_env = Some(env.into());
                     options = tail;
                 }
+                [flag, value, tail @ ..] if flag == "--request-timeout" => {
+                    ensure!(
+                        server.request_timeout.is_none(),
+                        "duplicate --request-timeout"
+                    );
+                    let seconds = value
+                        .to_str()
+                        .and_then(|value| value.parse::<u32>().ok())
+                        .filter(|&seconds| seconds > 0)
+                        .context("--request-timeout expects a positive number of seconds")?;
+                    server.request_timeout = Some(Duration::from_secs(seconds.into()));
+                    options = tail;
+                }
                 [flag, command @ ..] if flag == command_flag => {
                     ensure!(
                         !command.is_empty() || server.name.is_none(),
@@ -80,6 +96,10 @@ impl Server {
             }
         }
         Ok(server)
+    }
+
+    pub(crate) fn request_timeout(&self) -> Duration {
+        self.request_timeout.unwrap_or(mcp::REQUEST_TIMEOUT)
     }
 
     fn bearer_token(&self) -> Result<Option<String>> {
@@ -367,6 +387,61 @@ mod tests {
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
         assert_eq!(servers[0].command, ["fixture"]);
+    }
+
+    #[test]
+    fn request_timeout_is_scoped_to_its_server() {
+        let args = [
+            "/mount",
+            "--server",
+            "slow",
+            "https://example.com/mcp",
+            "--request-timeout",
+            "120",
+            "--server",
+            "fast",
+            "https://example.com/mcp",
+        ]
+        .map(OsString::from);
+        let (_, servers) = parse_mount(&args).unwrap();
+        assert_eq!(servers[0].request_timeout(), Duration::from_secs(120));
+        assert_eq!(servers[1].request_timeout(), mcp::REQUEST_TIMEOUT);
+
+        let args = [
+            "stdio://",
+            "/mount",
+            "--request-timeout",
+            "30",
+            "--",
+            "fixture",
+        ];
+        let (_, servers) = parse_mount(&args.map(OsString::from)).unwrap();
+        assert_eq!(servers[0].request_timeout(), Duration::from_secs(30));
+        assert_eq!(servers[0].command, ["fixture"]);
+
+        for value in ["0", "-1", "1.5", "", "seconds", "4294967296"] {
+            let args = [
+                "https://example.com/mcp",
+                "/mount",
+                "--request-timeout",
+                value,
+            ];
+            let error = parse_mount(&args.map(OsString::from)).err().unwrap();
+            assert!(
+                error.to_string().contains("positive number of seconds"),
+                "{value}"
+            );
+        }
+        let args = [
+            "https://example.com/mcp",
+            "/mount",
+            "--request-timeout",
+            "1",
+            "--request-timeout",
+            "2",
+        ];
+        let error = parse_mount(&args.map(OsString::from)).err().unwrap();
+        assert!(error.to_string().contains("duplicate --request-timeout"));
     }
 
     #[test]
