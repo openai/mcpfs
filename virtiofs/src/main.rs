@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::thread;
 
 use anyhow::{Context, Result, ensure};
-use mcpfs_vfs::{OpenLimits, Vfs, parse_mount};
+use mcpfs_vfs::{OpenLimits, Vfs, command_policy, parse_mount, split_policy_command};
 use signal_hook_registry::SigId;
 use tokio::io::AsyncReadExt;
 use tokio::runtime::Runtime;
@@ -20,8 +20,8 @@ use tokio::sync::oneshot;
 use vhost::vhost_user::Listener;
 
 const USAGE: &str = "Usage:
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] URL SOCKET [options]
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] SOCKET --server NAME URL [options] ...
+  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--policy-command PROGRAM] URL SOCKET [options]
+  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--policy-command PROGRAM] SOCKET --server NAME URL [options] ...
 
 Use the existing mcpfs mount options with a Unix socket path in place of the
 mountpoint. PATH is the absolute path to the mcpfs helper inside the guest.
@@ -142,7 +142,9 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
             .with_context(|| format!("{} requires a numeric ID", flag.to_string_lossy()))?;
         mount_args = rest;
     }
+    let (policy, mount_args) = split_policy_command(mount_args)?;
     let (socket, servers) = parse_mount(mount_args)?;
+    let policy = policy.map(|program| command_policy(program, &servers));
     let (_signals, shutdown) = ShutdownSignals::register()?;
     let (socket, mut listener) = Socket::bind(socket)?;
 
@@ -161,7 +163,7 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
         let (vfs, sessions) = tokio::select! {
             biased;
             signal = &mut shutdown => return signal,
-            result = Vfs::connect(servers, helper, Some(OPEN_LIMITS)) => result?,
+            result = Vfs::connect_with_policy(servers, helper, Some(OPEN_LIMITS), policy) => result?,
         };
         let fs = fs::GuestFs::new(vfs, runtime.handle().clone(), uid, gid);
         let serve = async move {
