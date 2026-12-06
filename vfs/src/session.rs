@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::{mcp, tree};
+use crate::{credential, mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 
@@ -16,6 +16,7 @@ pub struct Server {
     uri: String,
     resources: Vec<String>,
     token_env: Option<String>,
+    token_command: Option<PathBuf>,
     command: Vec<OsString>,
 }
 
@@ -28,6 +29,7 @@ impl Server {
             uri,
             resources: Vec::new(),
             token_env: None,
+            token_command: None,
             command: Vec::new(),
         };
         while !options.is_empty() {
@@ -55,6 +57,22 @@ impl Server {
                     server.token_env = Some(env.into());
                     options = tail;
                 }
+                [flag, value, tail @ ..] if flag == "--bearer-token-command" => {
+                    ensure!(
+                        server.uri != "stdio://",
+                        "--bearer-token-command is only valid for HTTP servers"
+                    );
+                    ensure!(
+                        server.token_command.is_none(),
+                        "duplicate --bearer-token-command"
+                    );
+                    ensure!(
+                        !value.is_empty(),
+                        "--bearer-token-command requires a program"
+                    );
+                    server.token_command = Some(PathBuf::from(value));
+                    options = tail;
+                }
                 [flag, command @ ..] if flag == command_flag => {
                     ensure!(
                         !command.is_empty() || server.name.is_none(),
@@ -66,6 +84,10 @@ impl Server {
                 _ => bail!("expected MCP server options"),
             }
         }
+        ensure!(
+            server.token_env.is_none() || server.token_command.is_none(),
+            "use either --bearer-token-env or --bearer-token-command, not both"
+        );
         if server.name.is_some() {
             if server.uri == "stdio://" {
                 ensure!(
@@ -83,7 +105,10 @@ impl Server {
     }
 
     fn bearer_token(&self) -> Result<Option<String>> {
-        if let Some(env) = &self.token_env {
+        if self.token_command.is_some() {
+            // The helper supplies every token, including the first.
+            Ok(None)
+        } else if let Some(env) = &self.token_env {
             let token =
                 std::env::var(env).with_context(|| format!("reading bearer token from {env}"))?;
             ensure!(
@@ -136,7 +161,17 @@ async fn start_server(
     paths: tree::Paths,
 ) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
     let label = server.name.as_deref().unwrap_or("MCP server");
-    let connect = mcp::connect(&server.uri, &server.command, token.as_deref(), token_envs);
+    let token_command = server
+        .token_command
+        .as_ref()
+        .map(|program| Arc::new(credential::TokenCommand::new(program)));
+    let connect = mcp::connect_with(
+        &server.uri,
+        &server.command,
+        token.as_deref(),
+        token_command,
+        token_envs,
+    );
     let service = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
@@ -367,6 +402,60 @@ mod tests {
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
         assert_eq!(servers[0].command, ["fixture"]);
+    }
+
+    #[test]
+    fn bearer_token_command_is_per_http_server() {
+        let args = [
+            "/mount",
+            "--server",
+            "kax",
+            "https://example.com/mcp",
+            "--bearer-token-command",
+            "/opt/token-helper",
+        ]
+        .map(OsString::from);
+        let (_, servers) = parse_mount(&args).unwrap();
+        assert_eq!(
+            servers[0].token_command.as_deref(),
+            Some(Path::new("/opt/token-helper"))
+        );
+        assert_eq!(servers[0].bearer_token().unwrap(), None);
+
+        let single = [
+            "https://example.com/mcp",
+            "/mnt",
+            "--bearer-token-command",
+            "/h",
+        ]
+        .map(OsString::from);
+        assert!(parse_mount(&single).unwrap().1[0].token_command.is_some());
+
+        for invalid in [
+            &[
+                "/m",
+                "--server",
+                "s",
+                "stdio://",
+                "--bearer-token-command",
+                "/h",
+                "--command",
+                "x",
+            ][..],
+            &[
+                "/m",
+                "--server",
+                "s",
+                "https://example.com/mcp",
+                "--bearer-token-env",
+                "T",
+                "--bearer-token-command",
+                "/h",
+            ],
+        ] {
+            let args: Vec<_> = invalid.iter().map(OsString::from).collect();
+            assert!(parse_mount(&args).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]

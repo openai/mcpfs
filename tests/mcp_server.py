@@ -296,6 +296,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if "--require-token-file" in sys.argv:
+            token_file = Path(sys.argv[sys.argv.index("--require-token-file") + 1])
+            if self.headers.get("Authorization") != f"Bearer {token_file.read_text().strip()}":
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Bearer realm="fixture"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
         method = req["method"]
         if (
             method not in {"server/discover", "initialize"}
