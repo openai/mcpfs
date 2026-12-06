@@ -29,7 +29,7 @@ To try mcpfs on a FUSE-capable host, run the single-server demo. It mounts the b
 
 ## Mount with FUSE
 
-Run these commands from the repository root on Linux. For an unprivileged mount, the user needs access to `/dev/fuse` and the FUSE 3 `fusermount3` helper. The mounted tool scripts use Bash.
+Run these commands from the repository root on Linux. For an unprivileged mount, the user needs access to `/dev/fuse` and the FUSE 3 `fusermount3` helper. The mounted tool scripts run `/bin/bash`, or when it does not exist, the absolute `bash` found on the mounting process's `PATH`.
 
 ```bash
 mkdir -p /tmp/openai-docs
@@ -75,7 +75,7 @@ The example exposes `docs/tools/` and the namespaces provided by `local/`. The m
 
 ## Serve a virtio-fs share
 
-Install the `mcpfs` binary and Bash inside the Linux guest for executable tool and search scripts. On the host, run the virtio-fs backend with that guest binary's path and a socket in a private runtime directory.
+Install the `mcpfs` binary and Bash at `/bin/bash` inside the Linux guest for executable tool and search scripts. On the host, run the virtio-fs backend with that guest binary's path and a socket in a private runtime directory.
 
 ```bash
 socket="$XDG_RUNTIME_DIR/mcpfs.sock"

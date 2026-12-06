@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
 use fuser::MountOption;
-use mcpfs_vfs::{Vfs, parse_mount};
+use mcpfs_vfs::{ScriptPaths, Vfs, parse_mount};
 use tokio::runtime::Runtime;
 
 const USAGE: &str = "\
@@ -21,8 +21,8 @@ fn mount(args: &[OsString]) -> Result<bool> {
         "mountpoint must be an existing directory"
     );
     let rt = Runtime::new()?;
-    let helper = std::env::current_exe()?;
-    let (vfs, sessions) = rt.block_on(Vfs::connect(servers, &helper, None))?;
+    let scripts = ScriptPaths::local(std::env::current_exe()?);
+    let (vfs, sessions) = rt.block_on(Vfs::connect(servers, &scripts, None))?;
     let fs = fs::Mount::new(vfs, rt.handle().clone());
     let mounted = fuser::mount2(
         fs,

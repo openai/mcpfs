@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
@@ -8,6 +7,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::catalog_budget::CatalogBudget;
+use crate::tool::ScriptPaths;
 
 pub(crate) const ROOT: u64 = 1;
 pub(crate) const MIME: &str = "user.mcp.mime_type";
@@ -209,14 +209,19 @@ impl Paths {
     }
 
     /// Build an executable inode and expose the tool's wire schemas verbatim as JSON.
-    pub(crate) fn tool_entry(&self, name: &str, desc: &Value, executable: &Path) -> Result<Entry> {
+    pub(crate) fn tool_entry(
+        &self,
+        name: &str,
+        desc: &Value,
+        scripts: &ScriptPaths,
+    ) -> Result<Entry> {
         // Help and option rendering have per-tool bounds. The helper path is
         // the one caller-supplied part without such a limit.
         let available = self
             .bytes
             .remaining()
-            .saturating_sub(include_bytes!("tool.sh").len());
-        crate::tool::quoted_len(executable.as_os_str().as_encoded_bytes(), available)
+            .saturating_sub(include_bytes!("tool.sh").len() + scripts.shebang().len());
+        crate::tool::quoted_len(scripts.helper.as_os_str().as_encoded_bytes(), available)
             .context("catalog exceeds mount byte limit")?;
         let mut attrs = BTreeMap::from([
             (NAME, name.as_bytes().to_vec()),
@@ -235,7 +240,7 @@ impl Paths {
         Ok(Entry {
             kind: Kind::Tool(Tool {
                 name: name.into(),
-                script: crate::tool::script(executable, name, desc).into(),
+                script: crate::tool::script(scripts, name, desc).into(),
             }),
             attrs,
             size: 0,
@@ -582,8 +587,8 @@ impl Tree {
         self.nodes.get(usize::try_from(ino.checked_sub(1)?).ok()?)
     }
 
-    pub(crate) fn add_search(&mut self, executable: &Path) -> Result<()> {
-        let script = crate::search::script(executable, self, &self.bytes)?;
+    pub(crate) fn add_search(&mut self, scripts: &ScriptPaths) -> Result<()> {
+        let script = crate::search::script(scripts, self, &self.bytes)?;
         self.bytes.charge(b"text/x-shellscript".len())?;
         self.add_node(
             ROOT,
@@ -682,7 +687,7 @@ mod tests {
     fn generated_tool_and_search_script_draw_from_the_catalog_budget() {
         let mut paths = Paths::default();
         let budget = paths.bytes.clone();
-        let helper = Path::new("mcpfs");
+        let helper = &ScriptPaths::guest("mcpfs".into());
         let name = "lookup";
         let desc = json!({"inputSchema": {"type": "object"}, "description": "Find a record"});
         let entry = paths.tool_entry(name, &desc, helper).unwrap();
@@ -750,7 +755,8 @@ mod tests {
             tree.node(dir2).unwrap().parent
         );
 
-        tree.add_search(Path::new("mcpfs")).unwrap();
+        tree.add_search(&ScriptPaths::guest("mcpfs".into()))
+            .unwrap();
         let Kind::Search(index) = &tree.node(inode_at(&tree, "search")).unwrap().entry.kind else {
             unreachable!()
         };
@@ -822,7 +828,8 @@ mod tests {
             trees.push((name.into(), Tree::build(paths).unwrap()));
         }
         let mut tree = Tree::merge(trees).unwrap();
-        tree.add_search(Path::new("mcpfs")).unwrap();
+        tree.add_search(&ScriptPaths::guest("mcpfs".into()))
+            .unwrap();
         let occurrences = 1 + tree
             .nodes
             .iter()

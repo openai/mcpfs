@@ -3,7 +3,7 @@ mod help;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
@@ -21,6 +21,67 @@ pub(crate) fn shell_word(script: &mut Vec<u8>, bytes: &[u8]) {
         }
     }
     script.push(b'\'');
+}
+
+/// Absolute paths that generated tool and search scripts run.
+#[derive(Clone, Debug)]
+pub struct ScriptPaths {
+    /// The mcpfs helper that encodes arguments and calls the mounted tool.
+    pub helper: PathBuf,
+    /// The Bash interpreter named on each script's shebang line.
+    pub bash: PathBuf,
+}
+
+const DEFAULT_BASH: &str = "/bin/bash";
+// Linux reads at most this many bytes of a script's first line.
+const SHEBANG_LIMIT: usize = 256;
+
+impl ScriptPaths {
+    /// Use /bin/bash, or when it does not exist, an absolute bash from `PATH`.
+    /// The result is fixed at mount time, so tools never depend on the caller's `PATH`.
+    pub fn local(helper: PathBuf) -> Self {
+        let bash = local_bash(Path::new(DEFAULT_BASH), std::env::var_os("PATH").as_deref());
+        Self { helper, bash }
+    }
+
+    /// Scripts for another system, such as a virtio-fs guest, run /bin/bash.
+    pub fn guest(helper: PathBuf) -> Self {
+        Self {
+            helper,
+            bash: DEFAULT_BASH.into(),
+        }
+    }
+
+    pub(crate) fn shebang(&self) -> Vec<u8> {
+        let mut line = b"#!".to_vec();
+        line.extend_from_slice(self.bash.as_os_str().as_encoded_bytes());
+        line.push(b'\n');
+        line
+    }
+}
+
+fn local_bash(default: &Path, search: Option<&std::ffi::OsStr>) -> PathBuf {
+    if default.exists() {
+        return default.into();
+    }
+    search
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join("bash"))
+        .find(|bash| usable_interpreter(bash))
+        .unwrap_or_else(|| default.into())
+}
+
+fn usable_interpreter(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let bytes = path.as_os_str().as_encoded_bytes();
+    // The kernel splits the shebang line at whitespace and does not unquote it.
+    path.is_absolute()
+        && 3 + bytes.len() <= SHEBANG_LIMIT
+        && bytes.iter().all(u8::is_ascii_graphic)
+        && path
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 const HELP_LIMIT: usize = 64 * 1024;
@@ -66,12 +127,12 @@ fn option_table(fields: &BTreeMap<&str, String>, fallback: &str, limit: usize) -
     Some(table)
 }
 
-pub(crate) fn script(executable: &Path, name: &str, desc: &Value) -> Vec<u8> {
-    script_with_limits(executable, name, desc, HELP_LIMIT, OPTION_LIMIT)
+pub(crate) fn script(paths: &ScriptPaths, name: &str, desc: &Value) -> Vec<u8> {
+    script_with_limits(paths, name, desc, HELP_LIMIT, OPTION_LIMIT)
 }
 
 fn script_with_limits(
-    executable: &Path,
+    paths: &ScriptPaths,
     name: &str,
     desc: &Value,
     help_limit: usize,
@@ -83,7 +144,7 @@ fn script_with_limits(
     let table = options
         .as_ref()
         .and_then(|options| option_table(&options.fields, &options.fallback, option_limit));
-    let mut out = b"#!/bin/bash\n".to_vec();
+    let mut out = paths.shebang();
     help::write_header(
         &mut out,
         name,
@@ -93,7 +154,7 @@ fn script_with_limits(
         help_limit,
     );
     out.extend_from_slice(b"\n# --- Executable logic ---\ndriver=");
-    shell_word(&mut out, executable.as_os_str().as_encoded_bytes());
+    shell_word(&mut out, paths.helper.as_os_str().as_encoded_bytes());
     out.extend_from_slice(if default_empty {
         b"\ndefault_stdin=--stdin-or-empty"
     } else {

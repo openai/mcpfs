@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::tool::ScriptPaths;
 use crate::{mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
@@ -132,7 +133,7 @@ async fn start_server(
     token: Option<String>,
     token_envs: &[String],
     mut cancelled: watch::Receiver<()>,
-    helper: &Path,
+    scripts: &ScriptPaths,
     paths: tree::Paths,
 ) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
     let label = server.name.as_deref().unwrap_or("MCP server");
@@ -149,7 +150,7 @@ async fn start_server(
     let discover = async {
         tokio::time::timeout(
             mcp::TIMEOUT,
-            mcp::catalog(service.peer(), &server.resources, helper, paths),
+            mcp::catalog(service.peer(), &server.resources, scripts, paths),
         )
         .await?
     };
@@ -190,7 +191,7 @@ async fn stop_servers(services: Vec<mcp::Session>) -> Result<()> {
 
 pub(crate) async fn start_servers(
     servers: Vec<Server>,
-    helper: &Path,
+    scripts: &ScriptPaths,
 ) -> Result<(tree::Tree, Sessions)> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
@@ -198,7 +199,7 @@ pub(crate) async fn start_servers(
         "multiple MCP servers require names"
     );
     let paths = tree::Paths::for_mount(servers.len(), servers[0].name.is_some())?;
-    let helper: Arc<Path> = Arc::from(helper);
+    let scripts = Arc::new(scripts.clone());
     let tokens: Vec<_> = servers
         .iter()
         .map(Server::bearer_token)
@@ -214,11 +215,11 @@ pub(crate) async fn start_servers(
     {
         let token_envs = token_envs.clone();
         let cancelled = cancelled.clone();
-        let helper = helper.clone();
+        let scripts = scripts.clone();
         pending.spawn(async move {
             (
                 index,
-                start_server(server, token, &token_envs, cancelled, &helper, paths).await,
+                start_server(server, token, &token_envs, cancelled, &scripts, paths).await,
             )
         });
     }
@@ -264,7 +265,7 @@ pub(crate) async fn start_servers(
         )
     };
     let tree = tree.and_then(|mut tree| {
-        tree.add_search(&helper)?;
+        tree.add_search(&scripts)?;
         Ok(tree)
     });
     match tree {
@@ -304,7 +305,7 @@ mod tests {
         let (_, servers) = parse_mount(&args).unwrap();
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            start_servers(servers, Path::new("mcpfs")),
+            start_servers(servers, &ScriptPaths::guest("mcpfs".into())),
         )
         .await
         .expect("failure should cancel the unresponsive peer")

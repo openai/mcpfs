@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::thread;
 
 use anyhow::{Context, Result, ensure};
-use mcpfs_vfs::{OpenLimits, Vfs, parse_mount};
+use mcpfs_vfs::{OpenLimits, ScriptPaths, Vfs, parse_mount};
 use signal_hook_registry::SigId;
 use tokio::io::AsyncReadExt;
 use tokio::runtime::Runtime;
@@ -126,6 +126,7 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
         helper.is_absolute(),
         "--guest-helper requires an absolute guest path"
     );
+    let scripts = ScriptPaths::guest(helper.into());
 
     // SAFETY: these getters take no arguments and always succeed.
     let (mut uid, mut gid) = unsafe { (libc::geteuid(), libc::getegid()) };
@@ -161,7 +162,7 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
         let (vfs, sessions) = tokio::select! {
             biased;
             signal = &mut shutdown => return signal,
-            result = Vfs::connect(servers, helper, Some(OPEN_LIMITS)) => result?,
+            result = Vfs::connect(servers, &scripts, Some(OPEN_LIMITS)) => result?,
         };
         let fs = fs::GuestFs::new(vfs, runtime.handle().clone(), uid, gid);
         let serve = async move {

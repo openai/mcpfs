@@ -13,7 +13,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ops::Range;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -26,7 +25,7 @@ use crate::tree::{Kind, MIME, Node, Tree};
 
 pub use search::run as search_script;
 pub use session::{Server, Sessions, parse_mount};
-pub use tool::input as tool_input;
+pub use tool::{ScriptPaths, input as tool_input};
 
 pub const ROOT: u64 = tree::ROOT;
 pub const MAX_TOOL_INPUT: usize = 8 * 1024 * 1024;
@@ -201,10 +200,10 @@ pub struct Vfs {
 }
 
 impl Vfs {
-    /// Discover the namespace, embed the helper path and apply any open-file limits.
+    /// Discover the namespace, embed the script paths and apply any open-file limits.
     pub async fn connect(
         servers: Vec<Server>,
-        helper: &Path,
+        scripts: &ScriptPaths,
         limits: Option<OpenLimits>,
     ) -> anyhow::Result<(Arc<Self>, Sessions)> {
         let open_budget = if let Some(limits) = limits {
@@ -220,7 +219,7 @@ impl Vfs {
         } else {
             None
         };
-        let (tree, sessions) = session::start_servers(servers, helper).await?;
+        let (tree, sessions) = session::start_servers(servers, scripts).await?;
         let backends = sessions
             .0
             .iter()

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
 use crate::catalog_budget::CatalogBudget;
+use crate::tool::ScriptPaths;
 use crate::tree::{DESCRIPTION, Entry, FRONTMATTER, NAME, NAMESPACES, ROOT, Tree, URI};
 
 const USAGE: &str = "Usage: search [--tools] [--resources] [--skills] [--] QUERY\n\
@@ -78,14 +79,15 @@ fn write_row(
 }
 
 /// Generate one executable with a catalog snapshot in shell comments after exec.
-pub(crate) fn script(executable: &Path, tree: &Tree, budget: &CatalogBudget) -> Result<Vec<u8>> {
-    crate::tool::quoted_len(
-        executable.as_os_str().as_encoded_bytes(),
-        budget.remaining(),
-    )
-    .context("catalog exceeds mount byte limit")?;
-    let mut header = b"#!/bin/bash\n# Search mounted MCP names and descriptions. Run with --help for usage.\nexec ".to_vec();
-    crate::tool::shell_word(&mut header, executable.as_os_str().as_encoded_bytes());
+pub(crate) fn script(paths: &ScriptPaths, tree: &Tree, budget: &CatalogBudget) -> Result<Vec<u8>> {
+    let helper = paths.helper.as_os_str().as_encoded_bytes();
+    crate::tool::quoted_len(helper, budget.remaining())
+        .context("catalog exceeds mount byte limit")?;
+    let mut header = paths.shebang();
+    header.extend_from_slice(
+        b"# Search mounted MCP names and descriptions. Run with --help for usage.\nexec ",
+    );
+    crate::tool::shell_word(&mut header, helper);
     header.extend_from_slice(b" search \"$0\" \"$@\"\n\n# Catalog snapshot\n");
     budget.write_bytes(|out| {
         out.write_all(&header)?;
