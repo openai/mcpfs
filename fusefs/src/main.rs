@@ -5,24 +5,27 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
 use fuser::MountOption;
-use mcpfs_vfs::{Vfs, parse_mount};
+use mcpfs_vfs::{Vfs, command_policy, parse_mount, split_policy_command};
 use tokio::runtime::Runtime;
 
 const USAGE: &str = "\
-mcpfs-fusefs mount SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]
-mcpfs-fusefs mount MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
+mcpfs-fusefs mount [--policy-command PROGRAM] SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]
+mcpfs-fusefs mount [--policy-command PROGRAM] MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
 
-In a named mount, --command consumes arguments up to the next --server.";
+In a named mount, --command consumes arguments up to the next --server.
+--policy-command runs before every tool call with the call as JSON on stdin; exit 0 allows it.";
 
 fn mount(args: &[OsString]) -> Result<bool> {
+    let (policy, args) = split_policy_command(args)?;
     let (mountpoint, servers) = parse_mount(args)?;
     ensure!(
         mountpoint.is_dir(),
         "mountpoint must be an existing directory"
     );
+    let policy = policy.map(|program| command_policy(program, &servers));
     let rt = Runtime::new()?;
     let helper = std::env::current_exe()?;
-    let (vfs, sessions) = rt.block_on(Vfs::connect(servers, &helper, None))?;
+    let (vfs, sessions) = rt.block_on(Vfs::connect_with_policy(servers, &helper, None, policy))?;
     let fs = fs::Mount::new(vfs, rt.handle().clone());
     let mounted = fuser::mount2(
         fs,

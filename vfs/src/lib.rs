@@ -3,6 +3,7 @@ mod catalog_budget;
 mod catalog_result;
 mod http;
 mod mcp;
+pub mod policy;
 mod search;
 mod session;
 mod stdio;
@@ -24,6 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::cache::{Cache, FetchTime};
 use crate::tree::{Kind, MIME, Node, Tree};
 
+pub use policy::{CommandPolicy, Decision, Policy, ToolCall};
 pub use search::run as search_script;
 pub use session::{Server, Sessions, parse_mount};
 pub use tool::input as tool_input;
@@ -186,8 +188,30 @@ impl Handles {
 }
 
 struct Backend {
+    name: Option<String>,
     client: mcp::Client,
     cache: Cache,
+}
+
+/// Split a leading `--policy-command PROGRAM` from mount arguments.
+pub fn split_policy_command(
+    args: &[std::ffi::OsString],
+) -> anyhow::Result<(Option<std::path::PathBuf>, &[std::ffi::OsString])> {
+    match args {
+        [flag, program, rest @ ..] if flag == "--policy-command" => {
+            anyhow::ensure!(!program.is_empty(), "--policy-command requires a program");
+            Ok((Some(program.into()), rest))
+        }
+        [flag] if flag == "--policy-command" => {
+            anyhow::bail!("--policy-command requires a program")
+        }
+        _ => Ok((None, args)),
+    }
+}
+
+/// A policy command that cannot see any of the mount's bearer tokens.
+pub fn command_policy(program: std::path::PathBuf, servers: &[Server]) -> Arc<dyn Policy> {
+    Arc::new(CommandPolicy::new(program).hide_env(servers.iter().filter_map(Server::token_env)))
 }
 
 /// A frozen MCP namespace with live clients, cached resource reads and open handles.
@@ -196,6 +220,7 @@ pub struct Vfs {
     backends: Vec<Backend>,
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
+    policy: Option<Arc<dyn Policy>>,
     next: AtomicU64,
     mounted: SystemTime,
 }
@@ -207,6 +232,21 @@ impl Vfs {
         helper: &Path,
         limits: Option<OpenLimits>,
     ) -> anyhow::Result<(Arc<Self>, Sessions)> {
+        Self::connect_with_policy(servers, helper, limits, None).await
+    }
+
+    /// Like [`Vfs::connect`], and ask `policy` before every tool call.
+    pub async fn connect_with_policy(
+        servers: Vec<Server>,
+        helper: &Path,
+        limits: Option<OpenLimits>,
+        policy: Option<Arc<dyn Policy>>,
+    ) -> anyhow::Result<(Arc<Self>, Sessions)> {
+        // Backends keep the order of `servers`.
+        let names: Vec<_> = servers
+            .iter()
+            .map(|server| server.name().map(str::to_owned))
+            .collect();
         let open_budget = if let Some(limits) = limits {
             anyhow::ensure!(
                 limits.handles <= Semaphore::MAX_PERMITS
@@ -224,7 +264,9 @@ impl Vfs {
         let backends = sessions
             .0
             .iter()
-            .map(|service| Backend {
+            .zip(names)
+            .map(|(service, name)| Backend {
+                name,
                 client: service.peer().clone(),
                 cache: service.service().clone(),
             })
@@ -234,6 +276,7 @@ impl Vfs {
             backends,
             handles: Mutex::default(),
             open_budget,
+            policy,
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
         };
@@ -495,6 +538,21 @@ impl Vfs {
             return Err(FsError::NotTool);
         };
         let backend = &self.backends[node.server];
+        if let Some(policy) = &self.policy {
+            let call = ToolCall {
+                server: backend.name.as_deref(),
+                tool: &tool.name,
+                arguments: &arguments,
+            };
+            if let Decision::Deny(reason) = policy.check(&call).await {
+                // Nothing was sent, so the cache stays valid.
+                let error = json!({"error": {"message": format!("denied by policy: {reason}")}});
+                return Ok(ToolOutput {
+                    bytes: serde_json::to_vec(&error).unwrap(),
+                    status: ToolStatus::Error,
+                });
+            }
+        }
         let result = mcp::call(&backend.client, &tool.name, arguments).await;
         // A failed tool call may also have changed remote state.
         backend.cache.clear();
@@ -535,5 +593,99 @@ mod tests {
         assert!(detached < latest);
         assert_eq!(handles.observed[&ino].modified, latest);
         assert_eq!(handles.observed[&ino].size, 2);
+    }
+
+    /// Allows one tool and records every call it is asked about.
+    struct OnlyTool {
+        allowed: &'static str,
+        seen: Mutex<Vec<(Option<String>, String)>>,
+    }
+
+    impl Policy for OnlyTool {
+        fn check<'a>(&'a self, call: &'a ToolCall<'a>) -> futures::future::BoxFuture<'a, Decision> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((call.server.map(str::to_owned), call.tool.to_owned()));
+            let decision = if call.tool == self.allowed {
+                Decision::Allow
+            } else {
+                Decision::Deny(format!("{} is not allowed", call.tool))
+            };
+            Box::pin(std::future::ready(decision))
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_runs_before_every_tool_call_and_denied_calls_never_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let args: Vec<std::ffi::OsString> = vec![
+            "/mount".into(),
+            "--server".into(),
+            "kax".into(),
+            "stdio://".into(),
+            "--command".into(),
+            "python3".into(),
+            fixture.into(),
+            "--call-log".into(),
+            log.clone().into(),
+        ];
+        let (_, servers) = parse_mount(&args).unwrap();
+        let policy = Arc::new(OnlyTool {
+            allowed: "lookup",
+            seen: Mutex::default(),
+        });
+        let (vfs, sessions) =
+            Vfs::connect_with_policy(servers, Path::new("mcpfs"), None, Some(policy.clone()))
+                .await
+                .unwrap();
+        let tools = vfs.lookup(ROOT, OsStr::new("kax")).unwrap().ino;
+        let tools = vfs.lookup(tools, OsStr::new("tools")).unwrap().ino;
+        let run = async |name: &str| {
+            let ino = vfs.lookup(tools, OsStr::new(name)).unwrap().ino;
+            let fh = vfs.open(ino).await.unwrap().fh;
+            let args: Map<String, Value> = serde_json::from_str(r#"{"foo":1}"#).unwrap();
+            vfs.invoke(ino, fh, args).await.unwrap()
+        };
+
+        let denied = run("do_stuff").await;
+        assert_eq!(denied.status, ToolStatus::Error);
+        assert_eq!(
+            String::from_utf8(denied.bytes).unwrap(),
+            r#"{"error":{"message":"denied by policy: do_stuff is not allowed"}}"#
+        );
+        let allowed = run("lookup").await;
+        assert_eq!(allowed.status, ToolStatus::Json);
+        assert_eq!(allowed.bytes, br#"{"foo":1}"#);
+
+        assert_eq!(
+            *policy.seen.lock().unwrap(),
+            [
+                (Some("kax".into()), "do_stuff".into()),
+                (Some("kax".into()), "lookup".into())
+            ]
+        );
+        // Only the allowed call reached the server.
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "lookup\n");
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn policy_command_is_split_from_mount_arguments() {
+        let args: Vec<std::ffi::OsString> = [
+            "--policy-command",
+            "/usr/bin/check",
+            "https://x/mcp",
+            "/mnt",
+        ]
+        .map(Into::into)
+        .to_vec();
+        let (program, rest) = split_policy_command(&args).unwrap();
+        assert_eq!(program.unwrap(), std::path::Path::new("/usr/bin/check"));
+        assert_eq!(rest, &args[2..]);
+        assert!(split_policy_command(&args[..1]).is_err());
+        assert_eq!(split_policy_command(&args[2..]).unwrap().0, None);
     }
 }

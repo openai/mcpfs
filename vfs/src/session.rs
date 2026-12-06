@@ -82,6 +82,16 @@ impl Server {
         Ok(server)
     }
 
+    /// The server's name in a named mount.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// The environment variable holding this server's bearer token, if any.
+    pub fn token_env(&self) -> Option<&str> {
+        self.token_env.as_deref()
+    }
+
     fn bearer_token(&self) -> Result<Option<String>> {
         if let Some(env) = &self.token_env {
             let token =
