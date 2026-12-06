@@ -123,6 +123,16 @@ fn empty_parameters_are_distinct_from_constraints_without_named_properties() {
             "The schema forbids additional properties.",
         ),
         (
+            json!({"type":"object", "properties":{"token":{"type":"string"}}}),
+            true,
+            "Every parameter is optional. A call with no input sends {}.",
+        ),
+        (
+            json!({"type":"object", "properties":{"token":{"type":"string"}}, "required":["token"]}),
+            false,
+            "--token (required)  string",
+        ),
+        (
             json!({"type":"object", "minProperties":1}),
             false,
             "minProperties  1",
@@ -138,7 +148,7 @@ fn empty_parameters_are_distinct_from_constraints_without_named_properties() {
         assert!(output.status.success());
         let manual = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
-            manual.contains("No declared parameters."),
+            manual.contains("A call with no input sends {}."),
             empty,
             "{manual}"
         );
@@ -317,6 +327,29 @@ fn composed_schemas_share_types_and_required_names_between_help_and_flags() {
             .to_string()
             .contains("Pass a JSON object")
     );
+}
+
+#[test]
+fn bare_call_sends_empty_object_only_when_no_field_is_required() {
+    for (schema, mode) in [
+        (
+            json!({"type":"object", "properties":{"token":{"type":"string"}}}),
+            "--stdin-or-empty",
+        ),
+        (
+            json!({"type":"object", "properties":{"token":{"type":"string"}}, "required":["token"]}),
+            "-",
+        ),
+    ] {
+        let desc = json!({"name":"info", "inputSchema":schema});
+        let output = shell(&desc, &["--pretty"]);
+        assert!(output.status.success());
+        let words = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            words.ends_with(&format!("\0--pretty\0{mode}\0")),
+            "{words:?}"
+        );
+    }
 }
 
 #[test]

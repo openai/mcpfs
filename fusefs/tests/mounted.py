@@ -114,7 +114,8 @@ def check_tool_cli(tool, call_log):
         )
 
     assert "Return the arguments" in output("--help")
-    invalid = subprocess.run([tool], input="", text=True, capture_output=True, timeout=10)
+    # Every do_stuff field is optional, so a bare call sends {}; an explicit - still demands JSON.
+    invalid = subprocess.run([tool, "-"], input="", text=True, capture_output=True, timeout=10)
     assert invalid.returncode != 0 and "JSON object on stdin" in invalid.stderr
     invalid = subprocess.run([tool, "--foo=wrong"], text=True, capture_output=True, timeout=10)
     assert invalid.returncode != 0 and "--foo" in invalid.stderr
@@ -144,10 +145,10 @@ def check_tool_cli(tool, call_log):
         )
         assert not result.stderr
         assert json.loads(result.stdout) == {}
-        os.write(master, b'{"foo":42}\n\x04')
-        prompt = subprocess.run([tool], stdin=slave, text=True, capture_output=True, timeout=10)
-        assert prompt.returncode == 0 and "JSON object on stdin" in prompt.stderr
-        assert json.loads(prompt.stdout) == {"foo": 42}
+        # All do_stuff fields are optional, so a terminal call sends {} instead of prompting.
+        bare = subprocess.run([tool], stdin=slave, text=True, capture_output=True, timeout=10)
+        assert bare.returncode == 0 and not bare.stderr
+        assert json.loads(bare.stdout) == {}
     finally:
         os.close(master)
         os.close(slave)
