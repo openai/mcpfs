@@ -1,6 +1,7 @@
 mod cache;
 mod catalog_budget;
 mod catalog_result;
+mod credential;
 mod http;
 mod mcp;
 mod search;

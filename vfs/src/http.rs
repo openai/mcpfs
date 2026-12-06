@@ -18,6 +18,7 @@ use rmcp::transport::streamable_http_client::{
 use sse_stream::SseStream;
 
 use crate::catalog_result::{CatalogRequests, RawMessage};
+use crate::credential::TokenCommand;
 
 // Match the SDK's stdio frame and SSE event limits.
 const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -31,6 +32,8 @@ type PostResponse = StreamableHttpPostResponse;
 pub(crate) struct BoundedHttpClient {
     client: reqwest::Client,
     catalog: Arc<CatalogRequests>,
+    /// When set, every request takes its bearer token from this helper.
+    tokens: Option<Arc<TokenCommand>>,
 }
 
 impl BoundedHttpClient {
@@ -42,7 +45,49 @@ impl BoundedHttpClient {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             catalog: Arc::default(),
+            tokens: None,
         })
+    }
+
+    pub(crate) fn with_token_command(mut self, tokens: Arc<TokenCommand>) -> Self {
+        self.tokens = Some(tokens);
+        self
+    }
+
+    /// The helper's token when one is configured, otherwise the SDK's static token.
+    async fn auth(&self, static_token: Option<String>) -> Result<Option<String>, HttpError> {
+        match &self.tokens {
+            Some(tokens) => {
+                tokens.token().await.map(Some).map_err(|error| {
+                    HttpError::UnexpectedServerResponse(format!("{error:#}").into())
+                })
+            }
+            None => Ok(static_token),
+        }
+    }
+
+    async fn send_post(
+        &self,
+        uri: &str,
+        message: &ClientJsonRpcMessage,
+        session_id: Option<&Arc<str>>,
+        auth_token: Option<&str>,
+        headers: &HashMap<HeaderName, HeaderValue>,
+    ) -> Result<Response, HttpError> {
+        let mut request = self
+            .client
+            .post(uri)
+            .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
+        if let Some(token) = auth_token {
+            request = request.bearer_auth(token);
+        }
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        if let Some(session_id) = session_id {
+            request = request.header(HEADER_SESSION_ID, session_id.as_ref());
+        }
+        Ok(request.json(message).send().await?)
     }
 
     fn decode(&self, body: &[u8]) -> serde_json::Result<ServerJsonRpcMessage> {
@@ -104,6 +149,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         headers: HashMap<HeaderName, HeaderValue>,
         max_event_size: usize,
     ) -> Result<BoxedSseResponse, HttpError> {
+        let auth_token = self.auth(auth_token).await?;
         let stream = self
             .client
             .get_stream_with_max_sse_event_size(
@@ -125,6 +171,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         auth_token: Option<String>,
         headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), HttpError> {
+        let auth_token = self.auth(auth_token).await?;
         self.client
             .delete_session(uri, session_id, auth_token, headers)
             .await
@@ -153,24 +200,37 @@ impl StreamableHttpClient for BoundedHttpClient {
         headers: HashMap<HeaderName, HeaderValue>,
         max_event_size: usize,
     ) -> Result<PostResponse, HttpError> {
-        let mut request = self
-            .client
-            .post(uri.as_ref())
-            .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "));
-        if let Some(token) = auth_token {
-            request = request.bearer_auth(token);
-        }
-        for (name, value) in headers {
-            if matches!(name.as_str(), "accept" | "mcp-session-id" | "last-event-id") {
-                return Err(HttpError::ReservedHeaderConflict(name.to_string()));
-            }
-            request = request.header(name, value);
-        }
-        if let Some(session_id) = &session_id {
-            request = request.header(HEADER_SESSION_ID, session_id.as_ref());
+        if let Some(name) = headers
+            .keys()
+            .find(|name| matches!(name.as_str(), "accept" | "mcp-session-id" | "last-event-id"))
+        {
+            return Err(HttpError::ReservedHeaderConflict(name.to_string()));
         }
         self.catalog.sent(&message);
-        let response = request.json(&message).send().await?;
+        let mut refreshed = false;
+        let response = loop {
+            let token = self.auth(auth_token.clone()).await?;
+            let response = self
+                .send_post(
+                    &uri,
+                    &message,
+                    session_id.as_ref(),
+                    token.as_deref(),
+                    &headers,
+                )
+                .await?;
+            // A 401 means the server rejected the request before acting on it, so one
+            // retry with a fresh token cannot repeat a side effect.
+            if response.status() == StatusCode::UNAUTHORIZED
+                && !refreshed
+                && let (Some(tokens), Some(rejected)) = (&self.tokens, &token)
+            {
+                tokens.invalidate(rejected).await;
+                refreshed = true;
+                continue;
+            }
+            break response;
+        };
         let status = response.status();
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
             && let Some(challenge) = response.headers().get(WWW_AUTHENTICATE)

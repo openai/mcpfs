@@ -54,7 +54,11 @@ This example uses the public documentation server. [OpenAI Docs MCP](https://dev
 | Local stdio, including authenticated bridges | `stdio:// /tmp/mcp -- program arg1 arg2` |
 | Concrete resource from a template or an unlisted URI | `https://host.example/mcp /tmp/mcp --resource 'records://team/42'` |
 
-For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. Have the server's auth client acquire or refresh the token and remount after replacing it. Stdio launches the supplied argv directly.
+For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. Have the server's auth client acquire or refresh the token and remount after replacing it, or use a credential helper (below). Stdio launches the supplied argv directly.
+
+### Refresh tokens with a credential helper
+
+Instead of a fixed token, give an HTTP server `--bearer-token-command PROGRAM` (after the URI, or among a named server's options). The program takes no arguments and prints either the token or `{"token":"...","expires_in":SECONDS}`. mcpfs runs it on first use and caches the token until shortly before it expires (five minutes for a bare token). When the server answers 401, mcpfs drops the token, runs the program again and retries that request once. A 401 means the server did not act on the request. The mount keeps working across token rotation without a remount. A server takes either `--bearer-token-env` or `--bearer-token-command`, not both.
 
 ### Recommendation
 

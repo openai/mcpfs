@@ -279,10 +279,22 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
 }
 
 /// Connect to a URI or an explicitly supplied local stdio command.
+#[cfg(test)]
 pub(crate) async fn connect(
     uri: &str,
     command: &[OsString],
     bearer_token: Option<&str>,
+    token_envs: &[String],
+) -> Result<Session> {
+    connect_with(uri, command, bearer_token, None, token_envs).await
+}
+
+/// Connect with either a fixed bearer token or a credential helper (HTTP only).
+pub(crate) async fn connect_with(
+    uri: &str,
+    command: &[OsString],
+    bearer_token: Option<&str>,
+    token_command: Option<std::sync::Arc<crate::credential::TokenCommand>>,
     token_envs: &[String],
 ) -> Result<Session> {
     let cache = Cache::default();
@@ -317,8 +329,11 @@ pub(crate) async fn connect(
     }
     // A lost response must never cause this client to replay a side-effecting tool call.
     config.reinit_on_expired_session = false;
-    let transport =
-        StreamableHttpClientTransport::with_client(crate::http::BoundedHttpClient::new()?, config);
+    let mut client = crate::http::BoundedHttpClient::new()?;
+    if let Some(tokens) = token_command {
+        client = client.with_token_command(tokens);
+    }
+    let transport = StreamableHttpClientTransport::with_client(client, config);
     Ok(timeout(TIMEOUT, cache.serve_with_lifecycle(transport, mode)).await??)
 }
 
@@ -903,6 +918,63 @@ mod tests {
             let result = call(service.peer(), "do_stuff", Map::new()).await.unwrap();
             assert_eq!(result.status, ToolStatus::Json);
             assert_eq!(result.bytes, b"{}");
+            service.cancel().await.unwrap();
+        });
+    }
+
+    /// Write an executable shell script from a child process, so no thread of the test
+    /// binary holds a write descriptor that a concurrent fork could inherit (ETXTBSY on exec).
+    fn write_script(path: &Path, body: &str) {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(
+            &mut child.stdin.take().unwrap(),
+            format!("#!/bin/sh\n{body}\n").as_bytes(),
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn credential_helper_token_is_refreshed_after_rotation() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let current = dir.path().join("current");
+            let runs = dir.path().join("runs");
+            std::fs::write(&current, "first-token\n").unwrap();
+            let helper = dir.path().join("helper");
+            write_script(
+                &helper,
+                &format!(
+                    "echo run >> '{}'\nprintf '{{\"token\":\"%s\",\"expires_in\":3600}}' \"$(cat '{}')\"",
+                    runs.display(),
+                    current.display()
+                ),
+            );
+            let required = current.to_str().unwrap();
+            let (_server, _lines, uri) = http_fixture(&["--require-token-file", required]).await;
+
+            // Without a token the server refuses the connection.
+            assert!(connect(&uri, &[], None, &[]).await.is_err());
+
+            let tokens = std::sync::Arc::new(crate::credential::TokenCommand::new(&helper));
+            let service = connect_with(&uri, &[], None, Some(tokens), &[]).await.unwrap();
+            let result = call(service.peer(), "do_stuff", Map::new()).await.unwrap();
+            assert_eq!(result.status, ToolStatus::Json);
+            let runs_before = std::fs::read_to_string(&runs).unwrap().lines().count();
+            assert_eq!(runs_before, 1, "a cached token is reused");
+
+            // The server now expects a new token. The next call is refused once,
+            // the helper runs again, and the same session carries on without a remount.
+            std::fs::write(&current, "second-token\n").unwrap();
+            let result = call(service.peer(), "do_stuff", Map::new()).await.unwrap();
+            assert_eq!(result.status, ToolStatus::Json);
+            assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 2);
             service.cancel().await.unwrap();
         });
     }

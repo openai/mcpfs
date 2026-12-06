@@ -750,6 +750,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sse-stream",
+ "tempfile",
  "tokio",
  "url",
 ]
