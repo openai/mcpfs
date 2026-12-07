@@ -713,6 +713,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcpfs-dirfs"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "getrandom",
+ "mcpfs-vfs",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mcpfs-fusefs"
 version = "0.1.0"
 dependencies = [

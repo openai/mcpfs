@@ -99,8 +99,35 @@ Each daemon serves one VMM connection with a high-priority queue and a single re
 
 For a resource whose size is learned on open, guest programs that use `sendfile` can see the initial zero size until the kernel refreshes its attributes. A direct read, such as `dd if=/mnt/mcp/resources/example`, fetches the bytes immediately.
 
+## Write a directory (Windows, or anywhere without a filesystem driver)
+
+`mcpfs-dirfs` writes the catalog as ordinary files into a directory and stays running to answer tool calls over a localhost socket. It needs no FUSE and no driver, so it runs on Windows. The other adapters are Linux only, so on Windows build this package alone:
+
+```powershell
+cargo build --release -p mcpfs-dirfs
+mkdir C:\tmp\mcp
+target\release\mcpfs-dirfs.exe serve https://developers.openai.com/mcp C:\tmp\mcp
+```
+
+It takes the same server arguments as `mcpfs-fusefs mount`, with the directory in place of the mountpoint. The directory must be empty or written by an earlier run. In another terminal:
+
+```powershell
+C:\tmp\mcp\search.cmd --tools 'OpenAPI'
+C:\tmp\mcp\tools\search_openai_docs.cmd --help
+C:\tmp\mcp\tools\search_openai_docs.cmd --pretty --query 'Responses API streaming' --limit=1
+```
+
+On Windows each tool is written twice: the generated Bash script (`tools/NAME`, runs from Git Bash) and a launcher (`tools\NAME.cmd`, runs from PowerShell and cmd without Bash). On Linux only the script is written. Differences from a mount:
+
+- Resources and skill files are fetched once, when the directory is written. Run `serve` again to refresh.
+- Names that Windows rejects (`< > : " / \ | ? *`, a trailing dot or space) are percent-encoded, so a merged tool `docs:search` is the file `docs%3Asearch`. `search` prints catalog paths, without this encoding.
+- The files are ordinary and writable; the original URI and tool name are not available as xattrs.
+- `.mcpfs\endpoint.json` holds the port and a token. Any process that can read that file can call the tools with the serving process's MCP credentials. On Linux only the owner can read it; on Windows the directory's access control decides.
+- Tested on Windows 11 and on Linux against the bundled fixture server over stdio only.
+
 ## Crates
 
+- `mcpfs-dirfs` writes the VFS out as a directory and serves tool calls for it, on Windows and Linux.
 - `mcpfs` provides the common tool and search commands and the helper binary for guests.
 - `mcpfs-fusefs` adapts the VFS to a local Linux FUSE mount.
 - `mcpfs-virtiofs` adapts the VFS to guest filesystem requests on vhost-user queues.

@@ -1,0 +1,17 @@
+[package]
+name = "mcpfs-dirfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Write MCP servers out as an ordinary directory, for systems without FUSE (Windows)"
+
+[dependencies]
+anyhow.workspace = true
+getrandom = "0.4"
+mcpfs-vfs = { path = "../vfs" }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+
+[dev-dependencies]
+tempfile.workspace = true
