@@ -41,6 +41,7 @@ const SKILLS: &str = "io.modelcontextprotocol/skills";
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const CANCEL_GRACE: Duration = Duration::from_millis(100);
 const MAX_MIME_XATTR_BYTES: usize = 64 * 1024;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) type Client = Peer<RoleClient>;
@@ -713,11 +714,20 @@ async fn request(
     deadline: Duration,
 ) -> Result<ServerResult, ServiceError> {
     // Let rmcp cancel timed-out requests so their HTTP POST slots can be reused.
-    client
-        .send_request_with_option(request, PeerRequestOptions::with_timeout(deadline))
-        .await?
-        .await_response()
+    // Both submission and the SDK's cancellation notification can block on a
+    // stdio server that stops reading: a large write holds the transport's
+    // writer lock, which the notification needs too. Bound each step so the
+    // caller still sees the deadline instead of hanging behind that write.
+    let handle = timeout(
+        deadline,
+        client.send_request_with_option(request, PeerRequestOptions::with_timeout(deadline)),
+    )
+    .await
+    .map_err(|_| ServiceError::Timeout { timeout: deadline })??;
+    // Give the SDK first chance to send its cancellation notification.
+    timeout(deadline + CANCEL_GRACE, handle.await_response())
         .await
+        .map_err(|_| ServiceError::Timeout { timeout: deadline })?
 }
 
 /// Return original bytes for a single resource, or lossless JSON for a multipart reply.
@@ -993,6 +1003,31 @@ mod tests {
             // The fixture is still holding the first POST before its headers.
             let result = call(client, "lookup", Map::new()).await.unwrap();
             assert_eq!(result.bytes, b"{}");
+            service.cancel().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn stdio_request_deadline_covers_a_blocked_send() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let command = server_command("--stop-reading");
+            let service = connect("stdio://", &command, None, &[]).await.unwrap();
+            let params =
+                CallToolRequestParams::new("do_stuff".to_owned()).with_arguments(Map::from_iter([
+                    ("value".into(), Value::String("x".repeat(1024 * 1024))),
+                ]));
+            let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
+            let deadline = Duration::from_millis(200);
+            let result = timeout(
+                Duration::from_secs(1),
+                request(service.peer(), message, deadline),
+            )
+            .await
+            .expect("a blocked stdio send must not outlive the request deadline");
+            assert!(
+                matches!(result, Err(ServiceError::Timeout { timeout }) if timeout == deadline)
+            );
             service.cancel().await.unwrap();
         });
     }

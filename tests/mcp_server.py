@@ -427,6 +427,11 @@ def serve_stdio():
             threading.Thread(target=send_held, args=(reply,), daemon=True).start()
         else:
             send(reply)
+        if "--stop-reading" in sys.argv and method == "server/discover":
+            # Leave stdin unread briefly so the next request blocks on the
+            # pipe, then exit so the client's write can fail and unwind.
+            time.sleep(2)
+            return
 
 
 if __name__ == "__main__":
