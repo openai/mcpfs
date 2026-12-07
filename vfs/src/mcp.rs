@@ -840,6 +840,20 @@ mod tests {
         ]
     }
 
+    fn delayed_server_command(seconds: u64) -> Vec<OsString> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let script = root.join("../tests/mcp_server.py");
+        vec![
+            "sh".into(),
+            "-c".into(),
+            format!(
+                "sleep {seconds}; exec python3 {} --modern",
+                script.display()
+            )
+            .into(),
+        ]
+    }
+
     #[tokio::test]
     async fn paginated_discovery_admits_entries_and_cursor_together() {
         let command = server_command("--modern");
@@ -1186,6 +1200,19 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("skill manifest omits"));
+    }
+
+    #[test]
+    fn slow_stdio_discovery_reply_can_still_mount() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // The server answers `server/discover` after the SDK's 10-second
+            // fallback to `initialize`. The late reply must still be accepted.
+            let cmd = delayed_server_command(11);
+            let service = connect("stdio://", &cmd, None, &[]).await.unwrap();
+            assert!(service.peer().peer_info().is_some());
+            service.cancel().await.unwrap();
+        });
     }
 
     #[test]
