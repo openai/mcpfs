@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::env::VarError;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
@@ -86,16 +87,30 @@ impl Server {
         if let Some(env) = &self.token_env {
             let token =
                 std::env::var(env).with_context(|| format!("reading bearer token from {env}"))?;
-            ensure!(
-                !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
-                "invalid bearer token in {env}"
-            );
-            Ok(Some(token))
+            valid_token(env, token).map(Some)
         } else if self.name.is_none() && self.uri != "stdio://" {
-            Ok(std::env::var(LEGACY_TOKEN_ENV).ok())
+            legacy_token(std::env::var(LEGACY_TOKEN_ENV))
         } else {
             Ok(None)
         }
+    }
+}
+
+fn valid_token(env: &str, token: String) -> Result<String> {
+    ensure!(
+        !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
+        "invalid bearer token in {env}"
+    );
+    Ok(token)
+}
+
+/// An empty legacy variable sends no token, like an unset one.
+fn legacy_token(token: Result<String, VarError>) -> Result<Option<String>> {
+    match token {
+        Err(VarError::NotPresent) => Ok(None),
+        Ok(token) if token.is_empty() => Ok(None),
+        Ok(token) => valid_token(LEGACY_TOKEN_ENV, token).map(Some),
+        Err(VarError::NotUnicode(_)) => bail!("invalid bearer token in {LEGACY_TOKEN_ENV}"),
     }
 }
 
@@ -367,6 +382,29 @@ mod tests {
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
         assert_eq!(servers[0].command, ["fixture"]);
+    }
+
+    #[test]
+    fn legacy_bearer_token_is_checked_before_use() {
+        assert_eq!(legacy_token(Err(VarError::NotPresent)).unwrap(), None);
+        // An empty value would otherwise send a bare "Bearer " header.
+        assert_eq!(legacy_token(Ok(String::new())).unwrap(), None);
+        assert_eq!(
+            legacy_token(Ok("abc.DEF-123".into())).unwrap().as_deref(),
+            Some("abc.DEF-123")
+        );
+        let mut invalid = vec![Ok("abc\n".to_owned()), Ok("abc def".to_owned())];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            invalid.push(Err(VarError::NotUnicode(OsString::from_vec(vec![0xff]))));
+        }
+        for token in invalid {
+            assert_eq!(
+                legacy_token(token).unwrap_err().to_string(),
+                "invalid bearer token in MCPFS_BEARER_TOKEN"
+            );
+        }
     }
 
     #[test]
