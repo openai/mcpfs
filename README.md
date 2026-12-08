@@ -69,7 +69,7 @@ target/release/mcpfs-fusefs mount /tmp/mcp \
   --server local stdio:// --command /path/to/mcp-server
 ```
 
-Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bearer-token-env VAR` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
+Repeat `--server NAME URI` to add a server. Put its `--resource URI`, `--bearer-token-env VAR` and `--max-call-timeout SECONDS` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
 
 The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
 
@@ -165,6 +165,13 @@ JSON output defaults to one compact line. Add `--pretty` to indent it, or `--pre
 
 Use `--` before a tool field named `help` or `pretty`. For example, `--pretty -- --pretty=false` indents output while sending `{"pretty":false}`, and `-- --help=topic` sends `{"help":"topic"}`.
 
+A call waits five seconds for a response by default. To give one call a different deadline, pass `--mcpfs-timeout SECONDS` or set `MCPFS_CALL_TIMEOUT_SECS` in its environment. The option wins over the variable, and neither is sent to the tool. The value must be a positive whole number of seconds; anything else exits with status 2 before the call. The deadline cannot exceed the server's `--max-call-timeout SECONDS` mount option, which defaults to 3600. A larger value uses the maximum and prints a warning on stderr. To send a tool field named `mcpfs-timeout`, put it in the JSON object or after `--`.
+
+```bash
+"$tool" --mcpfs-timeout 600 --query 'Responses API streaming'
+MCPFS_CALL_TIMEOUT_SECS=600 "$tool" '{"query":"Responses API streaming"}'
+```
+
 ### Mount cache
 
 Each server keeps up to 256 entries and 16 MiB of resource and skill contents and MIME metadata in memory. Entries live for up to 30 seconds. A resource's shorter `ttlMs` takes precedence, including zero. Discovery builds each distinct skill file once per server. Its paths under `resources/` and `skills/` are hard links to the same inode. Repeated manifest declarations must agree on the file's digest and size. Each open file keeps its own snapshot across expiry and invalidation.
@@ -194,8 +201,9 @@ Help is embedded in each script as literal data. Bash builtins handle help and s
 | APPEND | `_IOW('M', 0x70, char[4096])` | Append up to 4,092 JSON bytes. The first four bytes are a little-endian length. |
 | RUN | `_IO('M', 0x71)` | Seal the arguments and resolve one invocation. Returns 1 for JSON success, 2 for a tool or RPC error, and 3 for verbatim text encoded as a JSON string. Older daemons return 0 with the status in the result JSON. |
 | NEXT | `_IOR('M', 0x72, char[4096])` | Read the next framed chunk of compact JSON. A zero length means EOF. |
+| TIMEOUT | `_IOWR('M', 0x73, char[4096])` | Before RUN, set this invocation's deadline. The frame carries whole seconds as ASCII digits; the reply carries the deadline the daemon applies, capped at the server's maximum. Older daemons return `ENOTTY`. |
 
-The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. mcpfs starts cancelling an MCP resource read or tool call after five seconds without a response. A timed-out tool may already have changed remote state. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
+The kernel copies fixed-size frames between the helper and daemon. Arguments are limited to 8 MiB. Results span as many frames as needed. Independent opens have independent state. Reading or inspecting a script never invokes its tool. mcpfs starts cancelling an MCP resource read or tool call after five seconds without a response, or after the deadline set with TIMEOUT. A timed-out tool may already have changed remote state. Streamable HTTP limits each JSON response body and SSE event to 16 MiB.
 
 Tool invocations and resource fetches run independently of the FUSE request dispatcher. Directory listings, metadata, and reads from open files can proceed while an MCP request is pending. The server determines how it handles concurrent requests.
 

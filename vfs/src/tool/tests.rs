@@ -87,7 +87,7 @@ fn manual_formats_input_and_output_as_text() {
     );
     let manual = String::from_utf8(output.stdout).unwrap();
     assert!(manual.contains("DESCRIPTION\n  Pick a size.\n  Return the result."));
-    assert!(manual.contains("-- --pretty=VALUE or -- --help=VALUE"));
+    assert!(manual.contains("-- --pretty=VALUE, -- --help=VALUE or -- --mcpfs-timeout=VALUE"));
     assert_eq!(
         manual.split_once("INPUT SCHEMA\n").unwrap().1,
         "  --count (required)  integer

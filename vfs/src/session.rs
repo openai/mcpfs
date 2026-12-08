@@ -10,12 +10,14 @@ use tokio::task::JoinSet;
 use crate::{mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
+const DEFAULT_MAX_CALL_TIMEOUT: u64 = 3600;
 
 pub struct Server {
     name: Option<String>,
     uri: String,
     resources: Vec<String>,
     token_env: Option<String>,
+    max_call_timeout: Option<u64>,
     command: Vec<OsString>,
 }
 
@@ -28,6 +30,7 @@ impl Server {
             uri,
             resources: Vec::new(),
             token_env: None,
+            max_call_timeout: None,
             command: Vec::new(),
         };
         while !options.is_empty() {
@@ -55,6 +58,20 @@ impl Server {
                     server.token_env = Some(env.into());
                     options = tail;
                 }
+                [flag, value, tail @ ..] if flag == "--max-call-timeout" => {
+                    ensure!(
+                        server.max_call_timeout.is_none(),
+                        "duplicate --max-call-timeout"
+                    );
+                    let secs = value
+                        .to_str()
+                        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .filter(|&secs| secs > 0)
+                        .context("--max-call-timeout expects a positive whole number of seconds")?;
+                    server.max_call_timeout = Some(secs);
+                    options = tail;
+                }
                 [flag, command @ ..] if flag == command_flag => {
                     ensure!(
                         !command.is_empty() || server.name.is_none(),
@@ -80,6 +97,11 @@ impl Server {
             }
         }
         Ok(server)
+    }
+
+    /// Largest deadline, in seconds, that one tool call may request with --mcpfs-timeout.
+    pub(crate) fn max_call_timeout(&self) -> u64 {
+        self.max_call_timeout.unwrap_or(DEFAULT_MAX_CALL_TIMEOUT)
     }
 
     fn bearer_token(&self) -> Result<Option<String>> {
@@ -311,6 +333,26 @@ mod tests {
         .err()
         .expect("invalid endpoint must fail");
         assert_eq!(error.to_string(), "connecting to invalid");
+    }
+
+    #[test]
+    fn max_call_timeout_defaults_and_rejects_bad_values() {
+        let parse = |options: &[&str]| {
+            let mut args = vec!["stdio://", "/mount"];
+            args.extend_from_slice(options);
+            args.extend(["--", "fixture"]);
+            let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+            parse_mount(&args).map(|(_, servers)| servers[0].max_call_timeout())
+        };
+        assert_eq!(parse(&[]).unwrap(), DEFAULT_MAX_CALL_TIMEOUT);
+        assert_eq!(parse(&["--max-call-timeout", "600"]).unwrap(), 600);
+        for bad in ["0", "-1", "1.5", "ten", ""] {
+            assert!(parse(&["--max-call-timeout", bad]).is_err(), "{bad:?}");
+        }
+        assert!(
+            parse(&["--max-call-timeout", "5", "--max-call-timeout", "6"]).is_err(),
+            "duplicate"
+        );
     }
 
     #[test]

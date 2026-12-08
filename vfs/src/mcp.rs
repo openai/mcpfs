@@ -796,11 +796,12 @@ pub(crate) async fn call(
     client: &Client,
     name: &str,
     args: Map<String, Value>,
+    deadline: Option<Duration>,
 ) -> Result<ToolOutput> {
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-    let ServerResult::CallToolResult(result) = request(client, message, REQUEST_TIMEOUT).await?
-    else {
+    let deadline = deadline.unwrap_or(REQUEST_TIMEOUT);
+    let ServerResult::CallToolResult(result) = request(client, message, deadline).await? else {
         return Err(ServiceError::UnexpectedResponse.into());
     };
     tokio::task::spawn_blocking(move || {
@@ -900,7 +901,9 @@ mod tests {
                 .await
                 .unwrap();
             assert!(tree.node(ROOT).unwrap().child("tools").is_some());
-            let result = call(service.peer(), "do_stuff", Map::new()).await.unwrap();
+            let result = call(service.peer(), "do_stuff", Map::new(), None)
+                .await
+                .unwrap();
             assert_eq!(result.status, ToolStatus::Json);
             assert_eq!(result.bytes, b"{}");
             service.cancel().await.unwrap();
@@ -981,7 +984,7 @@ mod tests {
                 .unwrap();
             let client = service.peer();
             let stalled = timeout(Duration::from_secs(10), lines.next_line());
-            let (result, marker) = tokio::join!(call(client, "do_stuff", Map::new()), stalled);
+            let (result, marker) = tokio::join!(call(client, "do_stuff", Map::new(), None), stalled);
             assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
             let Err(error) = result else {
                 panic!("expected the tool call to time out");
@@ -991,7 +994,7 @@ mod tests {
             );
 
             // The fixture is still holding the first POST before its headers.
-            let result = call(client, "lookup", Map::new()).await.unwrap();
+            let result = call(client, "lookup", Map::new(), None).await.unwrap();
             assert_eq!(result.bytes, b"{}");
             service.cancel().await.unwrap();
         });

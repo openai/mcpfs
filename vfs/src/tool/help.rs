@@ -192,7 +192,7 @@ pub(super) fn option_types(schema: &Value, limit: usize) -> Option<Options<'_>> 
 
 // Fixed help is also used when the option table is omitted, so detailed help
 // cannot advertise named options the script will reject.
-const SHORT_HEADER: &[u8] = b"# USAGE\n#   Pass a JSON object as an argument or pipe it on stdin.\n#   Use --pretty to indent JSON output.\n#\n# Detailed help omitted because the tool metadata exceeds the display or option limit.\n";
+const SHORT_HEADER: &[u8] = b"# USAGE\n#   Pass a JSON object as an argument or pipe it on stdin.\n#   Use --pretty to indent JSON output.\n#   Use --mcpfs-timeout SECONDS to set the deadline of this call.\n#\n# Detailed help omitted because the tool metadata exceeds the display or option limit.\n";
 
 // Charge each node, key and string before sorting properties or formatting JSON.
 fn fits_help_budget(value: &Value, remaining: &mut usize, depth: usize) -> bool {
@@ -477,7 +477,7 @@ fn render(
         out,
         "  {command} [--pretty] < input.json\n  {command} [--pretty] 'JSON_OBJECT'\n"
     )?;
-    out.write_str("\nOPTIONS\n  --help  Show this page.\n  --pretty[=true|false]  Indent JSON output. JSON defaults to one compact line.\n  --  Pass remaining options to the tool. Use -- --pretty=VALUE or -- --help=VALUE.\n\nINPUT SCHEMA\n")?;
+    out.write_str("\nOPTIONS\n  --help  Show this page.\n  --pretty[=true|false]  Indent JSON output. JSON defaults to one compact line.\n  --mcpfs-timeout SECONDS  Deadline for this call, up to the server maximum. Not sent to the tool. MCPFS_CALL_TIMEOUT_SECS sets the same value.\n  --  Pass remaining options to the tool. Use -- --pretty=VALUE, -- --help=VALUE or -- --mcpfs-timeout=VALUE.\n\nINPUT SCHEMA\n")?;
     if fallback == "json-only" || fields.values().any(|hint| hint == "json-only") {
         line(
             out,

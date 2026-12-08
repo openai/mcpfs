@@ -17,6 +17,10 @@ const PAYLOAD: usize = FRAME - HEADER;
 pub const APPEND: u32 = nix::request_code_write!(b'M', 0x70, FRAME) as u32;
 pub const RUN: u32 = nix::request_code_none!(b'M', 0x71) as u32;
 pub const NEXT: u32 = nix::request_code_read!(b'M', 0x72, FRAME) as u32;
+/// Set the deadline of this handle's next RUN. The input frame holds whole seconds as
+/// ASCII digits. The output frame holds the seconds the daemon will use (clamped to its maximum).
+/// Send it before RUN. A daemon without it answers ENOTTY.
+pub const TIMEOUT: u32 = nix::request_code_readwrite!(b'M', 0x73, FRAME) as u32;
 // A zero RUN result comes from a daemon that does not report tool status.
 pub const RUN_SUCCEEDED: i32 = 1;
 pub const RUN_FAILED: i32 = 2;
@@ -48,6 +52,18 @@ pub fn listxattr(vfs: &Vfs, ino: u64) -> Result<Vec<u8>, i32> {
 fn fill_frame(frame: &mut [u8], data: &[u8]) {
     frame[..HEADER].copy_from_slice(&(data.len() as u32).to_le_bytes());
     frame[HEADER..HEADER + data.len()].copy_from_slice(data);
+}
+
+/// Whole positive seconds as ASCII digits. Values above u64 saturate (the daemon clamps them).
+fn parse_secs(digits: &[u8]) -> Option<u64> {
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let secs = std::str::from_utf8(digits)
+        .ok()?
+        .parse::<u64>()
+        .unwrap_or(u64::MAX);
+    (secs > 0).then_some(secs)
 }
 
 fn frame(data: &[u8]) -> [u8; FRAME] {
@@ -84,6 +100,7 @@ struct BufferedInput {
     bytes: Box<[u8]>,
     len: usize,
     permit: Option<OwnedSemaphorePermit>,
+    timeout_secs: Option<u64>,
 }
 
 impl BufferedInput {
@@ -130,6 +147,17 @@ impl Call {
             return Err(libc::EALREADY);
         };
         input.append(payload(data)?, budget)
+    }
+
+    fn set_timeout(&mut self, data: &[u8], max_secs: u64) -> Result<u64, i32> {
+        let Self::Input(input) = self else {
+            return Err(libc::EALREADY);
+        };
+        let secs = parse_secs(payload(data)?)
+            .ok_or(libc::EINVAL)?
+            .min(max_secs);
+        input.timeout_secs = Some(secs);
+        Ok(secs)
     }
 
     fn begin(&mut self) -> Result<BufferedInput, i32> {
@@ -247,6 +275,11 @@ impl Ioctls {
                     budget: self.budget.clone(),
                 }))
             }
+            TIMEOUT if input.len() == FRAME && output as usize == FRAME => {
+                let max_secs = vfs.max_call_timeout(ino).map_err(errno)?;
+                let secs = call.set_timeout(input, max_secs)?;
+                Ok(Prepared::Reply(frame(secs.to_string().as_bytes()).to_vec()))
+            }
             NEXT if input.is_empty() && output as usize == FRAME => {
                 Ok(Prepared::Reply(call.next()?))
             }
@@ -264,6 +297,7 @@ impl Run {
             state,
             budget,
         } = self;
+        let timeout = input.timeout_secs.map(std::time::Duration::from_secs);
         let parsed = tokio::task::spawn_blocking(move || {
             serde_json::from_slice(input.as_slice()).map_err(|_| input)
         });
@@ -279,7 +313,10 @@ impl Run {
                 return Err(libc::EIO);
             }
         };
-        let result = vfs.invoke(ino, fh, arguments).await.map_err(errno)?;
+        let result = vfs
+            .invoke(ino, fh, arguments, timeout)
+            .await
+            .map_err(errno)?;
         state.lock().unwrap().finish(result.bytes, &budget)?;
         Ok(match result.status {
             ToolStatus::Json => RUN_SUCCEEDED,
@@ -301,8 +338,28 @@ fn ioctl(file: &File, cmd: u32, frame: Option<&mut [u8; FRAME]>) -> io::Result<i
 }
 
 /// Send one JSON object over the script's own fd and read the complete result and status.
-fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32)> {
+fn invoke(path: &Path, input: &[u8], timeout_secs: Option<u64>) -> Result<(Vec<u8>, i32)> {
     let file = File::open(path).context("opening mounted tool")?;
+    if let Some(requested) = timeout_secs {
+        let mut buf = frame(requested.to_string().as_bytes());
+        match ioctl(&file, TIMEOUT, Some(&mut buf)) {
+            Ok(_) => {
+                let used = payload(&buf)
+                    .ok()
+                    .and_then(parse_secs)
+                    .context("invalid timeout reply")?;
+                if used < requested {
+                    eprintln!(
+                        "mcpfs: --mcpfs-timeout {requested} is above the mount maximum; this call uses {used} s"
+                    );
+                }
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ENOTTY) => eprintln!(
+                "mcpfs: this mount does not support --mcpfs-timeout; the call uses the mount default"
+            ),
+            Err(error) => return Err(error).context("setting the call timeout"),
+        }
+    }
     for chunk in input.chunks(PAYLOAD) {
         ioctl(&file, APPEND, Some(&mut frame(chunk))).context("appending ioctl arguments")?;
     }
@@ -321,11 +378,21 @@ fn invoke(path: &Path, input: &[u8]) -> Result<(Vec<u8>, i32)> {
 }
 
 pub fn invoke_cli(file: &Path, args: &[OsString]) -> Result<bool> {
+    let (timeout_secs, args) = match args {
+        [flag, value, args @ ..] if flag == "--mcpfs-timeout" => {
+            let secs = value
+                .to_str()
+                .and_then(|v| parse_secs(v.as_bytes()))
+                .context("--mcpfs-timeout expects a positive whole number of seconds")?;
+            (Some(secs), args)
+        }
+        _ => (None, args),
+    };
     let (pretty, args) = match args {
         [flag, args @ ..] if flag == "--pretty" => (true, args),
         _ => (false, args),
     };
-    let (bytes, status) = invoke(file, &mcpfs_vfs::tool_input(args)?)?;
+    let (bytes, status) = invoke(file, &mcpfs_vfs::tool_input(args)?, timeout_secs)?;
     write_result(&bytes, pretty, status, io::stdout().lock())
 }
 
@@ -383,6 +450,25 @@ mod tests {
         let mut output = Vec::new();
         assert!(!write_result(input, false, RUN_FAILED, &mut output).unwrap());
         assert_eq!(output.strip_suffix(b"\n"), Some(input.as_slice()));
+    }
+
+    #[test]
+    fn timeout_frame_parses_clamps_and_seals_with_run() {
+        assert_eq!(parse_secs(b"30"), Some(30));
+        assert_eq!(parse_secs(b"007"), Some(7));
+        assert_eq!(parse_secs(b"99999999999999999999999"), Some(u64::MAX));
+        for bad in [&b""[..], b"0", b"000", b"-1", b"1.5", b"ten", b" 5"] {
+            assert_eq!(parse_secs(bad), None, "{bad:?}");
+        }
+        let mut call = Call::Input(BufferedInput::default());
+        assert_eq!(call.set_timeout(&frame(b"0"), 3600), Err(libc::EINVAL));
+        assert_eq!(call.set_timeout(&frame(b"5000"), 3600), Ok(3600));
+        assert_eq!(call.set_timeout(&frame(b"30"), 3600), Ok(30));
+        call.append(&frame(b"{}"), &ByteBudget::default()).unwrap();
+        assert_eq!(call.begin().unwrap().timeout_secs, Some(30));
+        assert_eq!(call.set_timeout(&frame(b"30"), 3600), Err(libc::EALREADY));
+        let mut plain = Call::Input(BufferedInput::default());
+        assert_eq!(plain.begin().unwrap().timeout_secs, None);
     }
 
     #[test]
