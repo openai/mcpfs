@@ -316,6 +316,7 @@ fn insert_resource(paths: &mut Paths, uri: &str, entry: Entry, show_skill: bool)
     Ok(())
 }
 
+#[derive(Clone)]
 pub(crate) struct Node {
     pub(crate) parent: u64,
     pub(crate) nlink: u32,
@@ -343,6 +344,7 @@ impl Node {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Tree {
     nodes: Vec<Node>,
     bytes: CatalogBudget,
@@ -411,6 +413,14 @@ impl Tree {
             .1
             .bytes
             .clone();
+        Self::merge_with_budget(servers, bytes)
+    }
+
+    pub(crate) fn merge_with_budget(
+        servers: Vec<(String, Tree)>,
+        bytes: CatalogBudget,
+    ) -> Result<Self> {
+        ensure!(!servers.is_empty(), "missing server tree");
         let mut tree = Self::empty(bytes)?;
         let mut labels = Vec::with_capacity(servers.len());
         let mut roots = Vec::with_capacity(servers.len());

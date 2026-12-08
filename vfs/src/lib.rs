@@ -15,7 +15,7 @@ use std::ffi::OsStr;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value, json};
@@ -70,8 +70,8 @@ pub struct Attr {
     pub modified: SystemTime,
 }
 
-pub struct DirEntry<'a> {
-    pub name: &'a str,
+pub struct DirEntry {
+    pub name: String,
     pub ino: u64,
     pub kind: FileKind,
     pub next_offset: usize,
@@ -110,6 +110,7 @@ struct OpenFile {
     ino: u64,
     bytes: Arc<[u8]>,
     modified: SystemTime,
+    tool: Option<(usize, String)>,
     _handle: Option<OwnedSemaphorePermit>,
     _snapshot: Option<OwnedSemaphorePermit>,
 }
@@ -190,9 +191,9 @@ struct Backend {
     cache: Cache,
 }
 
-/// A frozen MCP namespace with live clients, cached resource reads and open handles.
+/// A live MCP namespace with swappable catalog snapshots, cached resource reads and open handles.
 pub struct Vfs {
-    tree: Tree,
+    tree: RwLock<Arc<Tree>>,
     backends: Vec<Backend>,
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
@@ -220,32 +221,40 @@ impl Vfs {
         } else {
             None
         };
-        let (tree, sessions) = session::start_servers(servers, helper).await?;
-        let backends = sessions
-            .0
+        let (tree, mount, services) = session::start_servers(servers, helper).await?;
+        let backends = services
             .iter()
             .map(|service| Backend {
                 client: service.peer().clone(),
                 cache: service.service().clone(),
             })
             .collect();
-        let vfs = Self {
-            tree,
+        let vfs = Arc::new(Self {
+            tree: RwLock::new(Arc::new(tree)),
             backends,
             handles: Mutex::default(),
             open_budget,
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
-        };
-        Ok((Arc::new(vfs), sessions))
+        });
+        let sessions = session::spawn_watchers(services, mount, Arc::downgrade(&vfs));
+        Ok((vfs, sessions))
     }
 
-    fn node(&self, ino: u64) -> Result<&Node, FsError> {
-        self.tree.node(ino).ok_or(FsError::NotFound)
+    fn tree(&self) -> Arc<Tree> {
+        self.tree.read().unwrap().clone()
+    }
+
+    pub(crate) fn replace_tree(&self, tree: Arc<Tree>) {
+        *self.tree.write().unwrap() = tree;
+        let mut handles = self.handles.lock().unwrap();
+        handles.observed.clear();
+        handles.observed_mime_bytes = 0;
     }
 
     pub fn lookup(&self, parent: u64, name: &OsStr) -> Result<Attr, FsError> {
-        let dir = self.node(parent)?;
+        let tree = self.tree();
+        let dir = tree.node(parent).ok_or(FsError::NotFound)?;
         if FileKind::of(dir) != FileKind::Directory {
             return Err(FsError::NotDirectory);
         }
@@ -255,11 +264,16 @@ impl Vfs {
             Some(name) => dir.child(name).ok_or(FsError::NotFound)?,
             None => return Err(FsError::NotFound),
         };
-        self.attr(ino, None)
+        self.attr_in(&tree, ino, None)
     }
 
     pub fn attr(&self, ino: u64, fh: Option<u64>) -> Result<Attr, FsError> {
-        let node = self.node(ino)?;
+        let tree = self.tree();
+        self.attr_in(&tree, ino, fh)
+    }
+
+    fn attr_in(&self, tree: &Tree, ino: u64, fh: Option<u64>) -> Result<Attr, FsError> {
+        let node = tree.node(ino).ok_or(FsError::NotFound)?;
         let (perm, size, modified) = match &node.entry.kind {
             Kind::Directory => (0o500, 0, self.mounted),
             Kind::Tool(tool) => (0o500, tool.script.len() as u64, self.mounted),
@@ -295,31 +309,35 @@ impl Vfs {
         &self,
         ino: u64,
         offset: usize,
-    ) -> Result<impl Iterator<Item = DirEntry<'_>>, FsError> {
-        let dir = self.node(ino)?;
+    ) -> Result<impl Iterator<Item = DirEntry>, FsError> {
+        let tree = self.tree();
+        let dir = tree.node(ino).ok_or(FsError::NotFound)?;
         if FileKind::of(dir) != FileKind::Directory {
             return Err(FsError::NotDirectory);
         }
-        Ok([(".", ino), ("..", dir.parent)]
-            .into_iter()
-            .skip(offset)
-            .chain(
-                dir.children
-                    .iter()
-                    .skip(offset.saturating_sub(2))
-                    .map(|(name, child)| (name.as_str(), *child)),
-            )
-            .enumerate()
-            .map(move |(index, (name, ino))| DirEntry {
+        let parent = dir.parent;
+        let total = 2 + dir.children.len();
+        Ok((offset..total).map(move |index| {
+            let (name, child_ino) = match index {
+                0 => (".".to_owned(), ino),
+                1 => ("..".to_owned(), parent),
+                n => {
+                    let (name, child) = &tree.node(ino).unwrap().children[n - 2];
+                    (name.clone(), *child)
+                }
+            };
+            DirEntry {
                 name,
-                ino,
-                kind: FileKind::of(self.tree.node(ino).unwrap()),
-                next_offset: offset + index + 1,
-            }))
+                ino: child_ino,
+                kind: FileKind::of(tree.node(child_ino).unwrap()),
+                next_offset: index + 1,
+            }
+        }))
     }
 
     pub async fn open(&self, ino: u64) -> Result<Opened, FsError> {
-        let node = self.node(ino)?;
+        let tree = self.tree();
+        let node = tree.node(ino).ok_or(FsError::NotFound)?;
         if matches!(node.entry.kind, Kind::Directory) {
             return Err(FsError::IsDirectory);
         }
@@ -334,10 +352,14 @@ impl Vfs {
                     .map_err(|_| FsError::TooManyOpenFiles)
             })
             .transpose()?;
-        let (bytes, metadata) = match &node.entry.kind {
+        let (bytes, metadata, tool) = match &node.entry.kind {
             Kind::Directory => unreachable!(),
-            Kind::Tool(tool) => (tool.script.clone(), None),
-            Kind::Search(script) => (script.clone(), None),
+            Kind::Tool(tool) => (
+                tool.script.clone(),
+                None,
+                Some((node.server, tool.name.clone())),
+            ),
+            Kind::Search(script) => (script.clone(), None, None),
             Kind::Resource(resource) => {
                 let backend = &self.backends[node.server];
                 let data = backend
@@ -348,7 +370,11 @@ impl Vfs {
                         eprintln!("mcpfs: resources/read: {e:#}");
                         FsError::Io
                     })?;
-                (data.bytes, Some((data.mime, data.digest, data.fetched)))
+                (
+                    data.bytes,
+                    Some((data.mime, data.digest, data.fetched)),
+                    None,
+                )
             }
         };
         // The catalog already owns script bytes. Charge each resource snapshot,
@@ -368,19 +394,24 @@ impl Vfs {
             .transpose()?;
         let fh = self.next.fetch_add(1, Ordering::Relaxed);
         let immutable = metadata.is_none();
+        let same_tree = Arc::ptr_eq(&tree, &self.tree());
         let mut handles = self.handles.lock().unwrap();
         let modified = if let Some((mime, digest, fetched)) = metadata {
-            handles.observe(
-                ino,
-                ObservedResource {
-                    size: bytes.len() as u64,
-                    mime,
-                    digest,
-                    fetched,
-                    modified: self.mounted,
-                },
-                self.open_budget.is_some(),
-            )
+            if same_tree {
+                handles.observe(
+                    ino,
+                    ObservedResource {
+                        size: bytes.len() as u64,
+                        mime,
+                        digest,
+                        fetched,
+                        modified: self.mounted,
+                    },
+                    self.open_budget.is_some(),
+                )
+            } else {
+                fetched.timestamp
+            }
         } else {
             self.mounted
         };
@@ -390,6 +421,7 @@ impl Vfs {
                 ino,
                 bytes,
                 modified,
+                tool,
                 _handle: handle,
                 _snapshot: snapshot,
             }),
@@ -434,7 +466,8 @@ impl Vfs {
     }
 
     pub fn getxattr(&self, ino: u64, name: &OsStr) -> Result<Cow<'_, [u8]>, FsError> {
-        let node = self.node(ino)?;
+        let tree = self.tree();
+        let node = tree.node(ino).ok_or(FsError::NotFound)?;
         if name == MIME
             && let Some(mime) = self
                 .handles
@@ -448,12 +481,13 @@ impl Vfs {
         }
         name.to_str()
             .and_then(|name| node.entry.attrs.get(name))
-            .map(|bytes| Cow::Borrowed(bytes.as_slice()))
+            .map(|bytes| Cow::Owned(bytes.clone()))
             .ok_or(FsError::NoAttribute)
     }
 
     pub fn listxattr(&self, ino: u64) -> Result<Vec<&'static str>, FsError> {
-        let node = self.node(ino)?;
+        let tree = self.tree();
+        let node = tree.node(ino).ok_or(FsError::NotFound)?;
         let mut names: Vec<_> = node.entry.attrs.keys().copied().collect();
         if !node.entry.attrs.contains_key(MIME)
             && self
@@ -470,17 +504,22 @@ impl Vfs {
     }
 
     pub fn validate_tool(&self, ino: u64, fh: u64) -> Result<(), FsError> {
+        let handles = self.handles.lock().unwrap();
+        if let Some(file) = handles.open.get(&fh).filter(|file| file.ino == ino) {
+            return if file.tool.is_some() {
+                Ok(())
+            } else {
+                Err(FsError::NotTool)
+            };
+        }
+        drop(handles);
         if !matches!(
-            self.tree.node(ino).map(|node| &node.entry.kind),
+            self.tree().node(ino).map(|node| &node.entry.kind),
             Some(Kind::Tool(_))
         ) {
             return Err(FsError::NotTool);
         }
-        let handles = self.handles.lock().unwrap();
-        if !handles.open.get(&fh).is_some_and(|file| file.ino == ino) {
-            return Err(FsError::BadHandle);
-        }
-        Ok(())
+        Err(FsError::BadHandle)
     }
 
     pub async fn invoke(
@@ -489,13 +528,23 @@ impl Vfs {
         fh: u64,
         arguments: Map<String, Value>,
     ) -> Result<ToolOutput, FsError> {
-        self.validate_tool(ino, fh)?;
-        let node = self.node(ino)?;
-        let Kind::Tool(tool) = &node.entry.kind else {
-            return Err(FsError::NotTool);
+        let (server, name) = {
+            let handles = self.handles.lock().unwrap();
+            if let Some(file) = handles.open.get(&fh).filter(|file| file.ino == ino) {
+                file.tool.clone().ok_or(FsError::NotTool)?
+            } else {
+                drop(handles);
+                if !matches!(
+                    self.tree().node(ino).map(|node| &node.entry.kind),
+                    Some(Kind::Tool(_))
+                ) {
+                    return Err(FsError::NotTool);
+                }
+                return Err(FsError::BadHandle);
+            }
         };
-        let backend = &self.backends[node.server];
-        let result = mcp::call(&backend.client, &tool.name, arguments).await;
+        let backend = &self.backends[server];
+        let result = mcp::call(&backend.client, &name, arguments).await;
         // A failed tool call may also have changed remote state.
         backend.cache.clear();
         Ok(result.unwrap_or_else(|error| ToolOutput {

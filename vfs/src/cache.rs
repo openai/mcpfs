@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::{Notify, OnceCell, watch};
 
 use crate::mcp::{self, Client};
 use crate::tree::Resource;
@@ -96,14 +96,89 @@ impl State {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct RefreshQueue {
+    dirty: Mutex<Vec<bool>>,
+    notify: Notify,
+}
+
+impl RefreshQueue {
+    pub(crate) fn new(servers: usize) -> Arc<Self> {
+        Arc::new(Self {
+            dirty: Mutex::new(vec![false; servers]),
+            notify: Notify::new(),
+        })
+    }
+
+    pub(crate) fn mark(&self, server: usize) {
+        let mut dirty = self.dirty.lock().unwrap();
+        if let Some(flag) = dirty.get_mut(server)
+            && !*flag
+        {
+            *flag = true;
+            self.notify.notify_one();
+        }
+    }
+
+    pub(crate) fn has_dirty(&self) -> bool {
+        self.dirty.lock().unwrap().iter().any(|&flag| flag)
+    }
+
+    pub(crate) fn take(&self) -> Vec<usize> {
+        let mut dirty = self.dirty.lock().unwrap();
+        dirty
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, flag)| std::mem::take(flag).then_some(index))
+            .collect()
+    }
+
+    pub(crate) async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
+#[derive(Debug, Default)]
+struct CatalogSignal {
+    dirty: bool,
+    target: Option<(usize, Arc<RefreshQueue>)>,
+}
+
 /// Private to a server session. Aliases with the same integrity requirements share reads.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Cache {
     state: Arc<Mutex<State>>,
     interests: Arc<OnceLock<watch::Sender<VecDeque<Arc<str>>>>>,
+    catalog_signal: Arc<Mutex<CatalogSignal>>,
 }
 
 impl Cache {
+    pub(crate) fn attach_refresh(&self, server: usize, queue: Arc<RefreshQueue>) {
+        let pending = {
+            let mut signal = self.catalog_signal.lock().unwrap();
+            signal.target = Some((server, queue.clone()));
+            std::mem::take(&mut signal.dirty)
+        };
+        if pending {
+            queue.mark(server);
+        }
+    }
+
+    pub(crate) fn notify_catalog_changed(&self) {
+        let target = {
+            let mut signal = self.catalog_signal.lock().unwrap();
+            match &signal.target {
+                Some((server, queue)) => Some((*server, queue.clone())),
+                None => {
+                    signal.dirty = true;
+                    None
+                }
+            }
+        };
+        if let Some((server, queue)) = target {
+            queue.mark(server);
+        }
+    }
     pub(crate) fn clear(&self) {
         let stale = std::mem::take(&mut *self.state.lock().unwrap());
         drop(stale);
