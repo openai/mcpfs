@@ -38,7 +38,7 @@ use crate::tree::{
 use crate::{ToolOutput, ToolStatus};
 
 const SKILLS: &str = "io.modelcontextprotocol/skills";
-const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
+pub(crate) const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MIME_XATTR_BYTES: usize = 64 * 1024;
@@ -57,35 +57,50 @@ impl ClientHandler for Cache {
 
     async fn on_resource_list_changed(&self, _: NotificationContext<RoleClient>) {
         self.clear();
+        self.notify_catalog_changed();
+    }
+
+    async fn on_tool_list_changed(&self, _: NotificationContext<RoleClient>) {
+        self.notify_catalog_changed();
     }
 }
 
-/// Follow resource changes without walking the catalog or delaying file reads.
+enum WatchTarget {
+    Resource(Arc<str>),
+    Catalog { resources: bool, tools: bool },
+}
+
+/// Follow resource and catalog changes without walking the catalog or delaying file reads.
 pub(crate) fn watch_resources(service: &Session) {
     let client = service.peer();
     let Some(info) = client.peer_info() else {
         return;
     };
-    let Some(resources) = &info.capabilities.resources else {
-        return;
-    };
+    let resources = info.capabilities.resources.as_ref();
+    let tools = info.capabilities.tools.as_ref();
     let client = client.clone();
     let cache = service.service().clone();
     if info.protocol_version == ProtocolVersion::V_2026_07_28 {
-        if resources.list_changed == Some(true) {
+        let watch_resources_list = resources.is_some_and(|r| r.list_changed == Some(true));
+        let watch_tools_list = tools.is_some_and(|t| t.list_changed == Some(true));
+        if watch_resources_list || watch_tools_list {
             let (keepalive, stop) = oneshot::channel();
             let client = client.clone();
             let cache = cache.clone();
+            let target = WatchTarget::Catalog {
+                resources: watch_resources_list,
+                tools: watch_tools_list,
+            };
             tokio::spawn(async move {
                 let _keepalive = keepalive;
-                watch_stream(client, cache, None, stop).await;
+                watch_stream(client, cache, target, stop).await;
             });
         }
-        if resources.subscribe == Some(true) {
+        if resources.is_some_and(|r| r.subscribe == Some(true)) {
             let reads = cache.track_reads();
             tokio::spawn(watch_modern(client, cache, reads));
         }
-    } else if resources.subscribe == Some(true) {
+    } else if resources.is_some_and(|r| r.subscribe == Some(true)) {
         let reads = cache.track_reads();
         tokio::spawn(watch_legacy(client, cache, reads));
     }
@@ -127,7 +142,7 @@ async fn watch_modern(client: Client, cache: Cache, mut reads: ReadInterests) {
                 let task = tokio::spawn(watch_stream(
                     client.clone(),
                     cache.clone(),
-                    Some(uri),
+                    WatchTarget::Resource(uri),
                     stopped,
                 ));
                 (stop, task)
@@ -146,30 +161,45 @@ async fn cancel_watch(subscription: &mut Subscription) -> bool {
 async fn watch_stream(
     client: Client,
     cache: Cache,
-    uri: Option<Arc<str>>,
+    target: WatchTarget,
     mut stop: oneshot::Receiver<()>,
 ) -> bool {
     let mut filter = SubscriptionFilter::new();
-    if let Some(uri) = &uri {
-        filter.resource_subscriptions = Some(vec![uri.to_string()]);
-    } else {
-        filter.resources_list_changed = Some(true);
+    match &target {
+        WatchTarget::Resource(uri) => {
+            filter.resource_subscriptions = Some(vec![uri.to_string()]);
+        }
+        WatchTarget::Catalog { resources, tools } => {
+            if *resources {
+                filter.resources_list_changed = Some(true);
+            }
+            if *tools {
+                filter.tools_list_changed = Some(true);
+            }
+        }
     }
-    let refresh = || match &uri {
-        Some(uri) => cache.invalidate(uri),
-        None => cache.clear(),
+    let refresh = || match &target {
+        WatchTarget::Resource(uri) => cache.invalidate(uri),
+        WatchTarget::Catalog {
+            resources: true, ..
+        } => cache.clear(),
+        WatchTarget::Catalog {
+            resources: false, ..
+        } => {}
     };
     while !client.is_transport_closed() {
         match timeout(WATCH_TIMEOUT, client.listen(filter.clone())).await {
             Ok(Ok(mut subscription)) => {
                 let acknowledged = subscription.acknowledged();
-                let accepted = if uri.is_some() {
-                    acknowledged
+                let accepted = match &target {
+                    WatchTarget::Resource(_) => acknowledged
                         .resource_subscriptions
                         .as_ref()
-                        .is_some_and(|uris| !uris.is_empty())
-                } else {
-                    acknowledged.resources_list_changed == Some(true)
+                        .is_some_and(|uris| !uris.is_empty()),
+                    WatchTarget::Catalog { resources, tools } => {
+                        (*resources && acknowledged.resources_list_changed == Some(true))
+                            || (*tools && acknowledged.tools_list_changed == Some(true))
+                    }
                 };
                 if accepted {
                     // Invalidate reads that may have missed a notification during setup.
@@ -183,6 +213,10 @@ async fn watch_stream(
                                 }
                                 Ok(Some(ServerNotification::ResourceListChangedNotification(_))) => {
                                     cache.clear();
+                                    cache.notify_catalog_changed();
+                                }
+                                Ok(Some(ServerNotification::ToolListChangedNotification(_))) => {
+                                    cache.notify_catalog_changed();
                                 }
                                 Ok(Some(_)) => {}
                                 Ok(None) => break false,

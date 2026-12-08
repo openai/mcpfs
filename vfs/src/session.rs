@@ -1,13 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 
-use crate::{mcp, tree};
+use crate::cache::RefreshQueue;
+use crate::catalog_budget::CatalogBudget;
+use crate::{Vfs, mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 
@@ -134,7 +136,7 @@ async fn start_server(
     mut cancelled: watch::Receiver<()>,
     helper: &Path,
     paths: tree::Paths,
-) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
+) -> Result<(Option<String>, Vec<String>, tree::Tree, mcp::Session), StartupFailure> {
     let label = server.name.as_deref().unwrap_or("MCP server");
     let connect = mcp::connect(&server.uri, &server.command, token.as_deref(), token_envs);
     let service = tokio::select! {
@@ -159,7 +161,7 @@ async fn start_server(
         result = discover => result.with_context(|| format!("discovering {label}")),
     };
     match tree {
-        Ok(tree) => Ok((server.name, tree, service)),
+        Ok(tree) => Ok((server.name, server.resources, tree, service)),
         Err(error) => Err(StartupFailure {
             error,
             service: Some(Box::new(service)),
@@ -167,12 +169,170 @@ async fn start_server(
     }
 }
 
+struct ServerCatalog {
+    name: Option<String>,
+    resources: Vec<String>,
+    client: mcp::Client,
+    tree: Option<tree::Tree>,
+}
+
+pub(crate) struct MountCatalog {
+    helper: Arc<Path>,
+    named: bool,
+    servers: Vec<ServerCatalog>,
+}
+
 /// Keeps the MCP clients and their resource watchers alive for a mounted VFS.
-pub struct Sessions(pub(crate) Vec<mcp::Session>);
+pub struct Sessions {
+    services: Vec<mcp::Session>,
+    shutdown: watch::Sender<bool>,
+    refresh: Option<JoinHandle<()>>,
+}
 
 impl Sessions {
-    pub async fn shutdown(self) -> Result<()> {
-        stop_servers(self.0).await
+    pub async fn shutdown(mut self) -> Result<()> {
+        let _ = self.shutdown.send(true);
+        if let Some(refresh) = self.refresh.take() {
+            let _ = refresh.await;
+        }
+        stop_servers(self.services).await
+    }
+}
+
+pub(crate) fn spawn_watchers(
+    services: Vec<mcp::Session>,
+    mount: MountCatalog,
+    vfs: Weak<Vfs>,
+) -> Sessions {
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let queue = RefreshQueue::new(services.len());
+    for (index, service) in services.iter().enumerate() {
+        service.service().attach_refresh(index, queue.clone());
+        mcp::watch_resources(service);
+    }
+    let refresh = tokio::spawn(refresh_loop(mount, queue, vfs, shutdown_rx));
+    Sessions {
+        services,
+        shutdown,
+        refresh: Some(refresh),
+    }
+}
+
+async fn refresh_loop(
+    mut mount: MountCatalog,
+    queue: Arc<RefreshQueue>,
+    vfs: Weak<Vfs>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        if !queue.has_dirty() {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => break,
+                _ = queue.notified() => {}
+            }
+            if !queue.has_dirty() {
+                continue;
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            _ = tokio::time::sleep(mcp::WATCH_DEBOUNCE) => {}
+        }
+        let dirty = queue.take();
+        if dirty.is_empty() {
+            continue;
+        }
+        let Some(target) = vfs.upgrade() else {
+            break;
+        };
+        let refreshed = tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            result = refresh_dirty(&mut mount, &dirty) => result,
+        };
+        if let Some(tree) = refreshed {
+            target.replace_tree(Arc::new(tree));
+        }
+    }
+}
+
+async fn refresh_dirty(mount: &mut MountCatalog, dirty: &[usize]) -> Option<tree::Tree> {
+    let mut updates = HashMap::new();
+    for &index in dirty {
+        let server = &mount.servers[index];
+        if server.client.is_transport_closed() {
+            continue;
+        }
+        let label = server.name.as_deref().unwrap_or("MCP server");
+        let paths = match tree::Paths::for_mount(mount.servers.len(), mount.named) {
+            Ok(mut list) => list.pop().unwrap(),
+            Err(error) => {
+                eprintln!("mcpfs: refreshing {label}: {error:#}");
+                continue;
+            }
+        };
+        match tokio::time::timeout(
+            mcp::TIMEOUT,
+            mcp::catalog(&server.client, &server.resources, &mount.helper, paths),
+        )
+        .await
+        {
+            Ok(Ok(tree)) => {
+                updates.insert(index, tree);
+            }
+            Ok(Err(error)) => {
+                eprintln!("mcpfs: refreshing {label}: {error:#}");
+            }
+            Err(_) => {
+                eprintln!("mcpfs: refreshing {label}: timed out");
+            }
+        }
+    }
+    if updates.is_empty() {
+        return None;
+    }
+    if !mount.named {
+        let mut tree = updates.into_values().next().unwrap();
+        return match tree.add_search(&mount.helper) {
+            Ok(()) => Some(tree),
+            Err(error) => {
+                eprintln!("mcpfs: rebuilding search index: {error:#}");
+                None
+            }
+        };
+    }
+    let named_trees = mount
+        .servers
+        .iter()
+        .enumerate()
+        .map(|(index, server)| {
+            let name = server.name.clone().expect("server names in a named mount");
+            let tree = updates
+                .get(&index)
+                .cloned()
+                .or_else(|| server.tree.clone())
+                .expect("named server subtree");
+            (name, tree)
+        })
+        .collect();
+    match tree::Tree::merge_with_budget(named_trees, CatalogBudget::default()).and_then(
+        |mut tree| {
+            tree.add_search(&mount.helper)?;
+            Ok(tree)
+        },
+    ) {
+        Ok(merged) => {
+            for (index, tree) in updates {
+                mount.servers[index].tree = Some(tree);
+            }
+            Some(merged)
+        }
+        Err(error) => {
+            eprintln!("mcpfs: merging refreshed catalog: {error:#}");
+            None
+        }
     }
 }
 
@@ -191,13 +351,14 @@ async fn stop_servers(services: Vec<mcp::Session>) -> Result<()> {
 pub(crate) async fn start_servers(
     servers: Vec<Server>,
     helper: &Path,
-) -> Result<(tree::Tree, Sessions)> {
+) -> Result<(tree::Tree, MountCatalog, Vec<mcp::Session>)> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
+    let named = servers[0].name.is_some();
     ensure!(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
         "multiple MCP servers require names"
     );
-    let paths = tree::Paths::for_mount(servers.len(), servers[0].name.is_some())?;
+    let paths = tree::Paths::for_mount(servers.len(), named)?;
     let helper: Arc<Path> = Arc::from(helper);
     let tokens: Vec<_> = servers
         .iter()
@@ -243,17 +404,26 @@ pub(crate) async fn start_servers(
         }
     }
     if let Some(error) = failure {
-        incomplete.extend(started.into_iter().map(|(_, (_, _, service))| service));
+        incomplete.extend(started.into_iter().map(|(_, (_, _, _, service))| service));
         let _ = stop_servers(incomplete).await;
         return Err(error);
     }
     // The merged tree records each backend by its position in the services slice.
     started.sort_unstable_by_key(|(index, _)| *index);
-    let (mut catalogs, services): (Vec<_>, Vec<_>) = started
-        .into_iter()
-        .map(|(_, (name, tree, service))| ((name, tree), service))
-        .unzip();
-    let tree = if catalogs.len() == 1 && catalogs[0].0.is_none() {
+    let mut catalogs = Vec::with_capacity(started.len());
+    let mut server_catalogs = Vec::with_capacity(started.len());
+    let mut services = Vec::with_capacity(started.len());
+    for (_, (name, resources, tree, service)) in started {
+        server_catalogs.push(ServerCatalog {
+            name: name.clone(),
+            resources,
+            client: service.peer().clone(),
+            tree: named.then(|| tree.clone()),
+        });
+        catalogs.push((name, tree));
+        services.push(service);
+    }
+    let tree = if !named {
         Ok(catalogs.pop().unwrap().1)
     } else {
         tree::Tree::merge(
@@ -268,12 +438,15 @@ pub(crate) async fn start_servers(
         Ok(tree)
     });
     match tree {
-        Ok(tree) => {
-            for service in &services {
-                mcp::watch_resources(service);
-            }
-            Ok((tree, Sessions(services)))
-        }
+        Ok(tree) => Ok((
+            tree,
+            MountCatalog {
+                helper,
+                named,
+                servers: server_catalogs,
+            },
+            services,
+        )),
         Err(error) => {
             let _ = stop_servers(services).await;
             Err(error)
