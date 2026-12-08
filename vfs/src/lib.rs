@@ -188,6 +188,7 @@ impl Handles {
 struct Backend {
     client: mcp::Client,
     cache: Cache,
+    max_call_timeout: u64,
 }
 
 /// A frozen MCP namespace with live clients, cached resource reads and open handles.
@@ -220,13 +221,16 @@ impl Vfs {
         } else {
             None
         };
+        let max_call_timeouts: Vec<_> = servers.iter().map(Server::max_call_timeout).collect();
         let (tree, sessions) = session::start_servers(servers, helper).await?;
         let backends = sessions
             .0
             .iter()
-            .map(|service| Backend {
+            .zip(max_call_timeouts)
+            .map(|(service, max_call_timeout)| Backend {
                 client: service.peer().clone(),
                 cache: service.service().clone(),
+                max_call_timeout,
             })
             .collect();
         let vfs = Self {
@@ -483,11 +487,21 @@ impl Vfs {
         Ok(())
     }
 
+    /// Largest per-call deadline, in seconds, that a caller may request for this tool.
+    pub fn max_call_timeout(&self, ino: u64) -> Result<u64, FsError> {
+        let node = self.node(ino)?;
+        let Kind::Tool(_) = &node.entry.kind else {
+            return Err(FsError::NotTool);
+        };
+        Ok(self.backends[node.server].max_call_timeout)
+    }
+
     pub async fn invoke(
         &self,
         ino: u64,
         fh: u64,
         arguments: Map<String, Value>,
+        timeout: Option<std::time::Duration>,
     ) -> Result<ToolOutput, FsError> {
         self.validate_tool(ino, fh)?;
         let node = self.node(ino)?;
@@ -495,7 +509,7 @@ impl Vfs {
             return Err(FsError::NotTool);
         };
         let backend = &self.backends[node.server];
-        let result = mcp::call(&backend.client, &tool.name, arguments).await;
+        let result = mcp::call(&backend.client, &tool.name, arguments, timeout).await;
         // A failed tool call may also have changed remote state.
         backend.cache.clear();
         Ok(result.unwrap_or_else(|error| ToolOutput {

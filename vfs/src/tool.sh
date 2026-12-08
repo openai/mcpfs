@@ -21,6 +21,7 @@ usage_error() {
 fields=()
 raw=()
 pretty=
+call_timeout=
 local_options=true
 while (( $# )); do
   if [[ $local_options == true ]]; then
@@ -41,6 +42,21 @@ while (( $# )); do
   option=${1#--}
   name=${option%%=*}
   [[ -n $name ]] || usage_error 'Expected a name after --.'
+  # --mcpfs-timeout sets the deadline of this call only. Before -- it is always the mcpfs
+  # option; a tool field with the same name goes in a JSON object or after --.
+  if [[ $local_options == true && $name == mcpfs-timeout ]]; then
+    [[ -z $call_timeout ]] || usage_error 'Duplicate option --mcpfs-timeout.'
+    if [[ $option == *=* ]]; then
+      call_timeout=${option#*=}
+    else
+      (( $# >= 2 )) || usage_error '--mcpfs-timeout needs a value in seconds.'
+      shift
+      call_timeout=$1
+    fi
+    [[ $call_timeout =~ ^[0-9]+$ && $call_timeout =~ [1-9] ]] || usage_error '--mcpfs-timeout expects a positive whole number of seconds.'
+    shift
+    continue
+  fi
   if [[ $local_options == true && $name == pretty ]]; then
     [[ -z $pretty ]] || usage_error 'Duplicate option --pretty.'
     pretty=true
@@ -71,7 +87,13 @@ while (( $# )); do
   shift
 done
 
+if [[ -z $call_timeout && -n ${MCPFS_CALL_TIMEOUT_SECS-} ]]; then
+  call_timeout=$MCPFS_CALL_TIMEOUT_SECS
+  [[ $call_timeout =~ ^[0-9]+$ && $call_timeout =~ [1-9] ]] || usage_error 'MCPFS_CALL_TIMEOUT_SECS expects a positive whole number of seconds.'
+fi
+
 args=(invoke "$0")
+if [[ -n $call_timeout ]]; then args+=(--mcpfs-timeout "$call_timeout"); fi
 if [[ $pretty == true ]]; then args+=(--pretty); fi
 if (( ${#fields[@]} )); then
   args+=(--fields "${fields[@]}")

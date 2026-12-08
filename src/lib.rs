@@ -4,7 +4,7 @@ use std::path::Path;
 use anyhow::{Result, bail};
 
 const USAGE: &str = "\
-mcpfs invoke TOOL_PATH [--pretty] [JSON_OBJECT | -]
+mcpfs invoke TOOL_PATH [--mcpfs-timeout SECONDS] [--pretty] [JSON_OBJECT | -]
 mcpfs search SEARCH_SCRIPT [--tools] [--resources] [--skills] QUERY";
 
 /// Run the helper commands used by generated tool and search scripts.
