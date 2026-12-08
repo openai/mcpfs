@@ -38,6 +38,7 @@ pub(crate) enum Kind {
     Resource(Resource),
     Tool(Tool),
     Search(Arc<[u8]>),
+    Static(Arc<[u8]>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -84,7 +85,7 @@ impl Entry {
                 resource.uri.capacity() + resource.digest.as_ref().map_or(0, String::capacity)
             }
             Kind::Tool(tool) => tool.name.capacity() + tool.script.len(),
-            Kind::Search(bytes) => bytes.len(),
+            Kind::Search(bytes) | Kind::Static(bytes) => bytes.len(),
         };
         identity
             + self
@@ -348,6 +349,11 @@ pub(crate) struct Tree {
     bytes: CatalogBudget,
 }
 
+pub(crate) enum MergedServer {
+    Ready { name: String, tree: Tree },
+    Failed { name: String, error: String },
+}
+
 impl Tree {
     /// Assign stable inode numbers for a mounted catalog, relocating prefix files to ~value.
     pub(crate) fn build(paths: Paths) -> Result<Self> {
@@ -404,20 +410,25 @@ impl Tree {
     }
 
     /// Import server trees, then hard-link their files into the merged namespaces.
-    pub(crate) fn merge(servers: Vec<(String, Tree)>) -> Result<Self> {
+    pub(crate) fn merge(servers: Vec<MergedServer>) -> Result<Self> {
         let bytes = servers
-            .first()
-            .context("missing server tree")?
-            .1
-            .bytes
-            .clone();
+            .iter()
+            .find_map(|server| match server {
+                MergedServer::Ready { tree, .. } => Some(tree.bytes.clone()),
+                MergedServer::Failed { .. } => None,
+            })
+            .context("missing server tree")?;
         let mut tree = Self::empty(bytes)?;
         let mut labels = Vec::with_capacity(servers.len());
         let mut roots = Vec::with_capacity(servers.len());
         let mut names = BTreeSet::new();
-        for (server, (name, source)) in servers.into_iter().enumerate() {
+        let mut backend_index = 0;
+        for entry in servers {
+            let name = match &entry {
+                MergedServer::Ready { name, .. } | MergedServer::Failed { name, .. } => name,
+            };
             ensure!(!name.is_empty(), "server name cannot be empty");
-            let label = component(&name);
+            let label = component(name);
             let directory = if NAMESPACES.contains(&name.as_str()) || name == "search" {
                 format!("~server-{name}")
             } else {
@@ -427,30 +438,45 @@ impl Tree {
                 names.insert(directory.clone()),
                 "duplicate server name: {name}"
             );
-            let offset = tree.nodes.len() as u64;
-            let root = offset + ROOT;
-            tree.link(ROOT, directory, root)?;
-            tree.nodes[0].nlink += 1;
-            labels.push(label);
-            roots.push(root);
-            tree.nodes.extend(
-                source
-                    .nodes
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, mut node)| {
-                        node.server = server;
-                        node.parent = if index == 0 {
-                            ROOT
-                        } else {
-                            node.parent + offset
-                        };
-                        for (_, child) in &mut node.children {
-                            *child += offset;
-                        }
-                        node
-                    }),
-            );
+            match entry {
+                MergedServer::Ready { tree: source, .. } => {
+                    let server = backend_index;
+                    backend_index += 1;
+                    let offset = tree.nodes.len() as u64;
+                    let root = offset + ROOT;
+                    tree.link(ROOT, directory, root)?;
+                    tree.nodes[0].nlink += 1;
+                    labels.push(label);
+                    roots.push(root);
+                    tree.nodes.extend(source.nodes.into_iter().enumerate().map(
+                        |(index, mut node)| {
+                            node.server = server;
+                            node.parent = if index == 0 {
+                                ROOT
+                            } else {
+                                node.parent + offset
+                            };
+                            for (_, child) in &mut node.children {
+                                *child += offset;
+                            }
+                            node
+                        },
+                    ));
+                }
+                MergedServer::Failed { mut error, .. } => {
+                    if !error.ends_with('\n') {
+                        error.push('\n');
+                    }
+                    let dir = tree.add_node(ROOT, directory, Entry::default())?;
+                    let error_entry = Entry {
+                        kind: Kind::Static(error.into_bytes().into()),
+                        attrs: BTreeMap::from([(MIME, b"text/plain".to_vec())]),
+                        size: 0,
+                    };
+                    tree.bytes.charge(error_entry.payload_bytes())?;
+                    tree.add_node(dir, "error.txt".into(), error_entry)?;
+                }
+            }
         }
         for namespace in NAMESPACES {
             let origins: Vec<_> = roots
@@ -819,7 +845,10 @@ mod tests {
             ] {
                 add_resource(&mut paths, uri, Entry::resource(uri, &json!({}))).unwrap();
             }
-            trees.push((name.into(), Tree::build(paths).unwrap()));
+            trees.push(MergedServer::Ready {
+                name: name.into(),
+                tree: Tree::build(paths).unwrap(),
+            });
         }
         let mut tree = Tree::merge(trees).unwrap();
         tree.add_search(Path::new("mcpfs")).unwrap();

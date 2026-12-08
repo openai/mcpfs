@@ -21,7 +21,7 @@ use vhost::vhost_user::Listener;
 
 const USAGE: &str = "Usage:
   mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] URL SOCKET [options]
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] SOCKET --server NAME URL [options] ...
+  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] SOCKET [--allow-partial-mount] --server NAME URL [options] ...
 
 Use the existing mcpfs mount options with a Unix socket path in place of the
 mountpoint. PATH is the absolute path to the mcpfs helper inside the guest.
@@ -142,7 +142,7 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
             .with_context(|| format!("{} requires a numeric ID", flag.to_string_lossy()))?;
         mount_args = rest;
     }
-    let (socket, servers) = parse_mount(mount_args)?;
+    let (socket, servers, options) = parse_mount(mount_args)?;
     let (_signals, shutdown) = ShutdownSignals::register()?;
     let (socket, mut listener) = Socket::bind(socket)?;
 
@@ -161,7 +161,7 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
         let (vfs, sessions) = tokio::select! {
             biased;
             signal = &mut shutdown => return signal,
-            result = Vfs::connect(servers, helper, Some(OPEN_LIMITS)) => result?,
+            result = Vfs::connect(servers, helper, Some(OPEN_LIMITS), options) => result?,
         };
         let fs = fs::GuestFs::new(vfs, runtime.handle().clone(), uid, gid);
         let serve = async move {

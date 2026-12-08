@@ -73,6 +73,8 @@ Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bear
 
 The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
 
+By default, a named mount fails fast if any server fails to connect or finish discovery. Pass `--allow-partial-mount` before `--server` to keep healthy servers mounted when one or more siblings fail. Each failed server is logged to stderr and exposes a read-only `<server>/error.txt` file containing the startup error. If every server fails, the mount still fails.
+
 ## Serve a virtio-fs share
 
 Install the `mcpfs` binary and Bash inside the Linux guest for executable tool and search scripts. On the host, run the virtio-fs backend with that guest binary's path and a socket in a private runtime directory.

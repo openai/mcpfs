@@ -10,19 +10,19 @@ use tokio::runtime::Runtime;
 
 const USAGE: &str = "\
 mcpfs-fusefs mount SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]
-mcpfs-fusefs mount MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
+mcpfs-fusefs mount MOUNTPOINT [--allow-partial-mount] --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
 
 In a named mount, --command consumes arguments up to the next --server.";
 
 fn mount(args: &[OsString]) -> Result<bool> {
-    let (mountpoint, servers) = parse_mount(args)?;
+    let (mountpoint, servers, options) = parse_mount(args)?;
     ensure!(
         mountpoint.is_dir(),
         "mountpoint must be an existing directory"
     );
     let rt = Runtime::new()?;
     let helper = std::env::current_exe()?;
-    let (vfs, sessions) = rt.block_on(Vfs::connect(servers, &helper, None))?;
+    let (vfs, sessions) = rt.block_on(Vfs::connect(servers, &helper, None, options))?;
     let fs = fs::Mount::new(vfs, rt.handle().clone());
     let mounted = fuser::mount2(
         fs,

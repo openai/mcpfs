@@ -25,7 +25,7 @@ use crate::cache::{Cache, FetchTime};
 use crate::tree::{Kind, MIME, Node, Tree};
 
 pub use search::run as search_script;
-pub use session::{Server, Sessions, parse_mount};
+pub use session::{MountOptions, Server, Sessions, parse_mount};
 pub use tool::input as tool_input;
 
 pub const ROOT: u64 = tree::ROOT;
@@ -206,6 +206,7 @@ impl Vfs {
         servers: Vec<Server>,
         helper: &Path,
         limits: Option<OpenLimits>,
+        options: MountOptions,
     ) -> anyhow::Result<(Arc<Self>, Sessions)> {
         let open_budget = if let Some(limits) = limits {
             anyhow::ensure!(
@@ -220,7 +221,7 @@ impl Vfs {
         } else {
             None
         };
-        let (tree, sessions) = session::start_servers(servers, helper).await?;
+        let (tree, sessions) = session::start_servers(servers, helper, options).await?;
         let backends = sessions
             .0
             .iter()
@@ -264,6 +265,7 @@ impl Vfs {
             Kind::Directory => (0o500, 0, self.mounted),
             Kind::Tool(tool) => (0o500, tool.script.len() as u64, self.mounted),
             Kind::Search(script) => (0o500, script.len() as u64, self.mounted),
+            Kind::Static(bytes) => (0o400, bytes.len() as u64, self.mounted),
             Kind::Resource(_) => {
                 let handles = self.handles.lock().unwrap();
                 let (size, modified) = fh
@@ -338,6 +340,7 @@ impl Vfs {
             Kind::Directory => unreachable!(),
             Kind::Tool(tool) => (tool.script.clone(), None),
             Kind::Search(script) => (script.clone(), None),
+            Kind::Static(bytes) => (bytes.clone(), None),
             Kind::Resource(resource) => {
                 let backend = &self.backends[node.server];
                 let data = backend
@@ -507,9 +510,36 @@ impl Vfs {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::time::{Instant, UNIX_EPOCH};
 
     use super::*;
+
+    fn fixture_script() -> OsString {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/mcp_server.py")
+            .into()
+    }
+
+    fn lookup_path(vfs: &Vfs, path: &str) -> Result<Attr, FsError> {
+        let mut attr = vfs.attr(ROOT, None)?;
+        for part in path.split('/') {
+            attr = vfs.lookup(attr.ino, OsStr::new(part))?;
+        }
+        Ok(attr)
+    }
+
+    async fn read_all(vfs: &Vfs, ino: u64) -> Vec<u8> {
+        let opened = vfs.open(ino).await.unwrap();
+        let attr = vfs.attr(ino, Some(opened.fh)).unwrap();
+        let bytes = vfs
+            .read(ino, opened.fh, 0, u32::try_from(attr.size).unwrap())
+            .unwrap()
+            .as_ref()
+            .to_vec();
+        assert!(vfs.release(ino, opened.fh));
+        bytes
+    }
 
     #[test]
     fn older_fetch_cannot_rollback_resource_attributes() {
@@ -535,5 +565,138 @@ mod tests {
         assert!(detached < latest);
         assert_eq!(handles.observed[&ino].modified, latest);
         assert_eq!(handles.observed[&ino].size, 2);
+    }
+
+    #[tokio::test]
+    async fn partial_mount_degrades_failed_server_and_keeps_healthy_backend() {
+        let script = fixture_script();
+        // Place the failing server BEFORE the healthy server to verify backend index alignment.
+        let mut fail_fast_args: Vec<OsString> = [
+            "/mount",
+            "--server",
+            "broken",
+            "bad://unsupported",
+            "--server",
+            "healthy",
+            "stdio://",
+            "--command",
+            "python3",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        fail_fast_args.push(script.clone());
+        fail_fast_args.push("--modern".into());
+
+        // Default mode (allow_partial_mount = false) fails fast.
+        let (_, servers, options) = parse_mount(&fail_fast_args).unwrap();
+        assert!(!options.allow_partial_mount);
+        let err = Vfs::connect(servers, Path::new("mcpfs"), None, options)
+            .await
+            .err()
+            .expect("default multi-server mount must fail fast");
+        assert!(format!("{err:#}").contains("connecting to broken"));
+
+        // With --allow-partial-mount, healthy server mounts and broken server exposes error.txt.
+        let mut partial_args: Vec<OsString> = [
+            "/mount",
+            "--allow-partial-mount",
+            "--server",
+            "broken",
+            "bad://unsupported",
+            "--server",
+            "tools",
+            "bad://also-unsupported",
+            "--server",
+            "healthy",
+            "stdio://",
+            "--command",
+            "python3",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        partial_args.push(script);
+        partial_args.push("--modern".into());
+
+        let (_, servers, options) = parse_mount(&partial_args).unwrap();
+        assert!(options.allow_partial_mount);
+        let (vfs, sessions) = Vfs::connect(servers, Path::new("mcpfs"), None, options)
+            .await
+            .expect("partial mount should succeed with one healthy server");
+
+        // Degraded server directory contains a read-only error.txt with root cause.
+        let broken_dir = lookup_path(&vfs, "broken").unwrap();
+        assert_eq!(broken_dir.kind, FileKind::Directory);
+        let error_attr = lookup_path(&vfs, "broken/error.txt").unwrap();
+        assert_eq!(error_attr.kind, FileKind::File);
+        assert_eq!(error_attr.perm, 0o400);
+        assert!(error_attr.size > 0);
+        assert_eq!(
+            vfs.getxattr(error_attr.ino, OsStr::new(tree::MIME))
+                .unwrap()
+                .as_ref(),
+            b"text/plain"
+        );
+        let error_text = String::from_utf8(read_all(&vfs, error_attr.ino).await).unwrap();
+        assert!(error_text.contains("connecting to broken"));
+        assert!(error_text.contains("expected an http(s) endpoint or stdio://"));
+        assert!(error_text.ends_with('\n'));
+
+        // Reserved server name ("tools") does not collide with merged tools/ directory.
+        let reserved_error = lookup_path(&vfs, "~server-tools/error.txt").unwrap();
+        let reserved_text = String::from_utf8(read_all(&vfs, reserved_error.ino).await).unwrap();
+        assert!(reserved_text.contains("connecting to tools"));
+
+        // Healthy server's tools and resources work via both merged and per-server paths
+        // (verifying backend index 0 matches sessions.0[0] despite failed servers ahead of it).
+        let tool_attr = lookup_path(&vfs, "tools/do_stuff").unwrap();
+        assert_eq!(
+            tool_attr.ino,
+            lookup_path(&vfs, "healthy/tools/do_stuff").unwrap().ino
+        );
+        let opened = vfs.open(tool_attr.ino).await.unwrap();
+        let output = vfs
+            .invoke(tool_attr.ino, opened.fh, Map::new())
+            .await
+            .unwrap();
+        assert_eq!(output.status, ToolStatus::Json);
+        assert_eq!(output.bytes, b"{}");
+        assert!(vfs.release(tool_attr.ino, opened.fh));
+
+        let skill_attr = lookup_path(&vfs, "skills/org/demo/SKILL.md").unwrap();
+        let skill_bytes = read_all(&vfs, skill_attr.ino).await;
+        assert!(skill_bytes.starts_with(b"---"));
+
+        // Search script is present and indexes the healthy server.
+        let search_attr = lookup_path(&vfs, "search").unwrap();
+        let search_script = String::from_utf8(read_all(&vfs, search_attr.ino).await).unwrap();
+        assert!(search_script.contains("tools/do_stuff"));
+
+        sessions.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_mount_fails_when_all_servers_fail() {
+        let args = [
+            "/mount",
+            "--allow-partial-mount",
+            "--server",
+            "first",
+            "bad://one",
+            "--server",
+            "second",
+            "bad://two",
+        ]
+        .map(OsString::from);
+        let (_, servers, options) = parse_mount(&args).unwrap();
+        let err = Vfs::connect(servers, Path::new("mcpfs"), None, options)
+            .await
+            .err()
+            .expect("mount must fail when every server fails");
+        let message = format!("{err:#}");
+        assert!(message.contains("all MCP servers failed to start"));
+        assert!(message.contains("first"));
+        assert!(message.contains("second"));
     }
 }
