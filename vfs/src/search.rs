@@ -5,6 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
+use unicode_casefold::UnicodeCaseFold;
 
 use crate::catalog_budget::CatalogBudget;
 use crate::tree::{DESCRIPTION, Entry, FRONTMATTER, NAME, NAMESPACES, ROOT, Tree, URI};
@@ -14,6 +15,14 @@ Search names and descriptions for a case-insensitive literal substring.\n\
 Print matching paths relative to the mount root.";
 
 const ROW: &str = "#[";
+
+/// Folds text for search with the default Unicode case folding, which
+/// `str::to_lowercase` alone does not give: `Σ` and `ς` both fold to `σ`, while
+/// lowercasing a word keeps its final sigma. The catalog and the query are
+/// folded here the same way, so either form of a letter matches.
+fn case_fold(text: &str) -> String {
+    text.case_fold().collect()
+}
 
 fn attr<'a>(entry: &'a Entry, name: &str) -> Option<&'a str> {
     std::str::from_utf8(entry.attrs.get(name)?).ok()
@@ -60,17 +69,17 @@ fn write_row(
         _ => {}
     }
     let extra = [name.filter(|name| *name != displayed), description];
-    // Bound the temporary lowercase strings as well as the serialized index.
-    let source_bytes = displayed.len() + extra.iter().flatten().map(|v| v.len()).sum::<usize>();
-    ensure!(
-        source_bytes <= budget.remaining(),
-        "catalog exceeds mount byte limit"
-    );
-    let mut searchable = displayed.to_lowercase();
+    let mut searchable = case_fold(displayed);
     for value in extra.into_iter().flatten() {
         searchable.push('\0');
-        searchable.push_str(&value.to_lowercase());
+        searchable.push_str(&case_fold(value));
     }
+    // Bound the case-folded strings as well as the serialized index: folding can
+    // lengthen text (`ß` folds to `ss`), so the stored length is what is charged.
+    ensure!(
+        searchable.len() <= budget.remaining(),
+        "catalog exceeds mount byte limit"
+    );
     script.write_all(b"#")?;
     serde_json::to_writer(&mut *script, &(path, searchable))?;
     script.write_all(b"\n")?;
@@ -146,10 +155,8 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
         }
         ensure!(query.replace(arg).is_none(), "{USAGE}");
     }
-    let query = query
-        .filter(|query| !query.is_empty())
-        .context(USAGE)?
-        .to_lowercase();
+    let query = query.filter(|query| !query.is_empty()).context(USAGE)?;
+    let query = case_fold(query);
     let mut catalog = BufReader::new(File::open(script).context("opening mounted search script")?);
     let mut out = BufWriter::new(io::stdout().lock());
     if !scopes.contains(&true) {
@@ -174,4 +181,21 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
     }
     out.flush()?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::case_fold;
+
+    // Lowercasing a whole word gives its final sigma, and lowercasing a query
+    // alone does not: the catalog and the query must fold, or a search for
+    // either form of sigma misses a description that carries the other.
+    #[test]
+    fn folds_both_sigma_forms_for_a_search() {
+        let catalog = case_fold("do_stuff ΟΣ status");
+        for query in ["Σ", "σ", "ς", "ΟΣ", "STATUS"] {
+            assert!(catalog.contains(&case_fold(query)), "{query}");
+        }
+        assert!(!catalog.contains(&case_fold("missing")));
+    }
 }
