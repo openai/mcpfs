@@ -425,3 +425,57 @@ fn option_analysis_skips_descriptive_text_and_stops_at_its_work_budget() {
     assert_eq!(options.fields["count"], "integer");
     assert!(help::option_types(&schema, 4).is_none());
 }
+
+#[test]
+fn bare_call_sends_an_empty_object_when_no_parameter_is_required() {
+    let optional = "Every parameter is optional. A call with no input sends {}.";
+    for (schema, bare_input, synopsis, note) in [
+        (
+            json!({"type":"object", "properties":{"token":{"type":"string"}}}),
+            "--stdin-or-empty",
+            Some("  list [--pretty] [TOOL_OPTIONS]\n"),
+            Some(optional),
+        ),
+        (
+            json!({"type":"object", "properties":{"token":{"type":"string"}}, "required":[]}),
+            "--stdin-or-empty",
+            Some("  list [--pretty] [TOOL_OPTIONS]\n"),
+            Some(optional),
+        ),
+        (
+            json!({"type":"object", "patternProperties":{"^x-":{"type":"string"}}}),
+            "--stdin-or-empty",
+            None,
+            Some(optional),
+        ),
+        (
+            json!({"type":"object", "properties":{"token":{"type":"string"}}, "required":["token"]}),
+            "-",
+            Some("  list [--pretty] TOOL_OPTIONS\n"),
+            None,
+        ),
+    ] {
+        let desc = json!({"name":"list", "inputSchema":schema});
+        let output = shell(&desc, &[]);
+        assert!(output.status.success());
+        let words: Vec<_> = output.stdout.split(|&b| b == 0).collect();
+        assert_eq!(words[words.len() - 2], bare_input.as_bytes(), "{schema}");
+
+        let manual = String::from_utf8(shell(&desc, &["--help"]).stdout).unwrap();
+        if let Some(synopsis) = synopsis {
+            assert!(manual.contains(synopsis), "{manual}");
+        }
+        assert_eq!(
+            note.is_some_and(|n| manual.contains(n)),
+            note.is_some(),
+            "{manual}"
+        );
+        assert!(!manual.contains("No declared parameters."), "{manual}");
+    }
+    // Named options still work for a tool whose parameters are all optional.
+    let desc = json!({"name":"list", "inputSchema":{"type":"object", "properties":{"token":{"type":"string"}}}});
+    assert_eq!(
+        arguments(&desc, &["--token", "007"]).unwrap(),
+        json!({"token":"007"})
+    );
+}
