@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::env::VarError;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
@@ -86,15 +87,32 @@ impl Server {
         if let Some(env) = &self.token_env {
             let token =
                 std::env::var(env).with_context(|| format!("reading bearer token from {env}"))?;
-            ensure!(
-                !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
-                "invalid bearer token in {env}"
-            );
-            Ok(Some(token))
+            checked_token(env, token).map(Some)
         } else if self.name.is_none() && self.uri != "stdio://" {
-            Ok(std::env::var(LEGACY_TOKEN_ENV).ok())
+            legacy_token(std::env::var(LEGACY_TOKEN_ENV))
         } else {
             Ok(None)
+        }
+    }
+}
+
+fn checked_token(env: &str, token: String) -> Result<String> {
+    ensure!(
+        !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()),
+        "invalid bearer token in {env}"
+    );
+    Ok(token)
+}
+
+/// The single-server token is optional, so unset and empty both mean no header.
+fn legacy_token(value: Result<String, VarError>) -> Result<Option<String>> {
+    match value {
+        Err(VarError::NotPresent) => Ok(None),
+        Ok(token) if token.is_empty() => Ok(None),
+        value => {
+            let token =
+                value.with_context(|| format!("reading bearer token from {LEGACY_TOKEN_ENV}"))?;
+            checked_token(LEGACY_TOKEN_ENV, token).map(Some)
         }
     }
 }
@@ -283,6 +301,8 @@ pub(crate) async fn start_servers(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::ffi::OsStringExt;
+
     use super::*;
 
     #[tokio::test]
@@ -367,6 +387,31 @@ mod tests {
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
         assert_eq!(servers[0].command, ["fixture"]);
+    }
+
+    #[test]
+    fn legacy_bearer_token_is_checked_like_a_named_one() {
+        let token = |value: &str| legacy_token(Ok(value.into()));
+        assert_eq!(legacy_token(Err(VarError::NotPresent)).unwrap(), None);
+        // A bare "Bearer " header is never a credential, so empty means no token.
+        assert_eq!(token("").unwrap(), None);
+        assert_eq!(
+            token("abc.DEF-123").unwrap().as_deref(),
+            Some("abc.DEF-123")
+        );
+        for invalid in ["abc\n", "abc def", "caf\u{e9}"] {
+            let error = token(invalid).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "invalid bearer token in MCPFS_BEARER_TOKEN"
+            );
+        }
+        let not_utf8 = OsString::from_vec(vec![0x66, 0x80]);
+        let error = legacy_token(Err(VarError::NotUnicode(not_utf8))).unwrap_err();
+        assert!(
+            error.to_string().contains("MCPFS_BEARER_TOKEN"),
+            "{error:#}"
+        );
     }
 
     #[test]
