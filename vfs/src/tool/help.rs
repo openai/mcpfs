@@ -271,8 +271,10 @@ fn sorted_fields(v: &Value) -> Vec<(&String, &Value)> {
     fields
 }
 
-// Only infer a bare call for a plain argument object. A schema with no properties
-// can still require input through required, minProperties, a reference or a composition.
+// Only infer a bare call for a plain argument object with nothing required. An absent
+// property is never checked against its subschema, so optional properties keep {} valid.
+// A schema can still require input through required, minProperties, a reference or a
+// composition, and those keep requiring explicit JSON.
 pub(super) fn defaults_to_empty_object(input: &Value) -> bool {
     input["type"] == "object"
         && input.as_object().is_some_and(|schema| {
@@ -280,9 +282,7 @@ pub(super) fn defaults_to_empty_object(input: &Value) -> bool {
                 "type" | "$schema" | "$id" | "$comment" | "$defs" | "definitions" | "title"
                 | "description" | "default" | "examples" | "deprecated" | "readOnly"
                 | "writeOnly" => true,
-                "properties" | "patternProperties" => {
-                    value.as_object().is_some_and(|p| p.is_empty())
-                }
+                "properties" | "patternProperties" => value.is_object(),
                 "required" => value.as_array().is_some_and(Vec::is_empty),
                 "additionalProperties" => value.is_boolean(),
                 _ => false,
@@ -468,7 +468,9 @@ fn render(
     out.write_str("\nDESCRIPTION\n")?;
     line(out, 2, description)?;
     writeln!(out, "\nSYNOPSIS\n  {command} --help")?;
-    if default_empty {
+    if default_empty && has_named_options {
+        writeln!(out, "  {command} [--pretty] [TOOL_OPTIONS]")?;
+    } else if default_empty {
         writeln!(out, "  {command} [--pretty]")?;
     } else if has_named_options {
         writeln!(out, "  {command} [--pretty] TOOL_OPTIONS")?;
@@ -486,10 +488,17 @@ fn render(
         )?;
     }
     if default_empty {
+        let declared = ["properties", "patternProperties"]
+            .iter()
+            .any(|key| input[key].as_object().is_some_and(|p| !p.is_empty()));
         line(
             out,
             2,
-            "No declared parameters. A call with no input sends {}.",
+            if declared {
+                "Every parameter is optional. A call with no input sends {}."
+            } else {
+                "No declared parameters. A call with no input sends {}."
+            },
         )?;
         if input.get("additionalProperties").is_none() {
             line(out, 2, "The schema allows additional properties.")?;
