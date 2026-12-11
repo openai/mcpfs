@@ -15,6 +15,16 @@ Print matching paths relative to the mount root.";
 
 const ROW: &str = "#[";
 
+/// Lowercase one character at a time and give final sigma its ordinary form, so the
+/// catalog and the query fold the same way. `str::to_lowercase` would turn a word-final
+/// `Σ` into `ς` in the catalog but a lone `Σ` query into `σ`.
+fn fold(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ς' { 'σ' } else { c })
+        .collect()
+}
+
 fn attr<'a>(entry: &'a Entry, name: &str) -> Option<&'a str> {
     std::str::from_utf8(entry.attrs.get(name)?).ok()
 }
@@ -60,16 +70,16 @@ fn write_row(
         _ => {}
     }
     let extra = [name.filter(|name| *name != displayed), description];
-    // Bound the temporary lowercase strings as well as the serialized index.
+    // Bound the temporary folded strings as well as the serialized index.
     let source_bytes = displayed.len() + extra.iter().flatten().map(|v| v.len()).sum::<usize>();
     ensure!(
         source_bytes <= budget.remaining(),
         "catalog exceeds mount byte limit"
     );
-    let mut searchable = displayed.to_lowercase();
+    let mut searchable = fold(displayed);
     for value in extra.into_iter().flatten() {
         searchable.push('\0');
-        searchable.push_str(&value.to_lowercase());
+        searchable.push_str(&fold(value));
     }
     script.write_all(b"#")?;
     serde_json::to_writer(&mut *script, &(path, searchable))?;
@@ -146,15 +156,24 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
         }
         ensure!(query.replace(arg).is_none(), "{USAGE}");
     }
-    let query = query
-        .filter(|query| !query.is_empty())
-        .context(USAGE)?
-        .to_lowercase();
-    let mut catalog = BufReader::new(File::open(script).context("opening mounted search script")?);
+    let query = fold(query.filter(|query| !query.is_empty()).context(USAGE)?);
+    let catalog = BufReader::new(File::open(script).context("opening mounted search script")?);
     let mut out = BufWriter::new(io::stdout().lock());
     if !scopes.contains(&true) {
         scopes.fill(true);
     }
+    search(catalog, scopes, &query, &mut out)?;
+    out.flush()?;
+    Ok(true)
+}
+
+/// Print the path of every catalog row in an enabled namespace that contains the query.
+fn search(
+    mut catalog: impl BufRead,
+    scopes: [bool; NAMESPACES.len()],
+    query: &str,
+    out: &mut impl Write,
+) -> Result<()> {
     let mut line = String::new();
     while catalog.read_line(&mut line)? != 0 {
         if line.starts_with(ROW) {
@@ -165,13 +184,54 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
                 .iter()
                 .zip(scopes)
                 .any(|(name, enabled)| *name == namespace && enabled)
-                && searchable.contains(&query)
+                && searchable.contains(query)
             {
                 writeln!(out, "{path}")?;
             }
         }
         line.clear();
     }
-    out.flush()?;
-    Ok(true)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn matches(entry: &Entry, query: &str) -> bool {
+        let budget = CatalogBudget::default();
+        let mut catalog = Vec::new();
+        write_row(&mut catalog, "tools/do_stuff", "tools", entry, &budget).unwrap();
+        let query = fold(query);
+        let mut out = Vec::new();
+        search(
+            catalog.as_slice(),
+            [true; NAMESPACES.len()],
+            &query,
+            &mut out,
+        )
+        .unwrap();
+        match out.as_slice() {
+            b"" => false,
+            b"tools/do_stuff\n" => true,
+            other => panic!("unexpected output {:?}", String::from_utf8_lossy(other)),
+        }
+    }
+
+    #[test]
+    fn case_insensitive_matches_both_sigma_forms() {
+        let entry = Entry {
+            attrs: [
+                (NAME, b"do_stuff".to_vec()),
+                (DESCRIPTION, "ΟΣ status".as_bytes().to_vec()),
+            ]
+            .into(),
+            ..Entry::default()
+        };
+        // Σ lowercases to ς at the end of a word and to σ elsewhere.
+        for query in ["Σ", "σ", "ς", "ΟΣ", "ος", "οσ", "STATUS", "do_STUFF"] {
+            assert!(matches(&entry, query), "{query} should match");
+        }
+        assert!(!matches(&entry, "missing"));
+    }
 }
