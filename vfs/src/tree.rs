@@ -203,9 +203,12 @@ impl Paths {
             .collect())
     }
 
+    fn encode_json(budget: &CatalogBudget, value: &Value) -> Result<Vec<u8>> {
+        budget.write_bytes(|out| Ok(serde_json::to_writer(out, value)?))
+    }
+
     pub(crate) fn json_bytes(&self, value: &Value) -> Result<Vec<u8>> {
-        self.bytes
-            .write_bytes(|out| Ok(serde_json::to_writer(out, value)?))
+        Self::encode_json(&CatalogBudget::with_limit(self.bytes.remaining()), value)
     }
 
     /// Build an executable inode and expose the tool's wire schemas verbatim as JSON.
@@ -218,16 +221,22 @@ impl Paths {
             .saturating_sub(include_bytes!("tool.sh").len());
         crate::tool::quoted_len(executable.as_os_str().as_encoded_bytes(), available)
             .context("catalog exceeds mount byte limit")?;
+        // Bound schema serialization against remaining budget without charging
+        // before store() accounts for the full entry payload.
+        let schema_budget = CatalogBudget::with_limit(self.bytes.remaining());
         let mut attrs = BTreeMap::from([
             (NAME, name.as_bytes().to_vec()),
             (MIME, b"text/x-shellscript".to_vec()),
             (
                 "user.mcp.input_schema",
-                self.json_bytes(&desc["inputSchema"])?,
+                Self::encode_json(&schema_budget, &desc["inputSchema"])?,
             ),
         ]);
-        if let Some(schema) = desc.get("outputSchema") {
-            attrs.insert("user.mcp.output_schema", self.json_bytes(schema)?);
+        if let Some(schema) = desc.get("outputSchema").filter(|v| !v.is_null()) {
+            attrs.insert(
+                "user.mcp.output_schema",
+                Self::encode_json(&schema_budget, schema)?,
+            );
         }
         if let Some(text) = desc["description"].as_str() {
             attrs.insert(DESCRIPTION, text.as_bytes().to_vec());
@@ -851,5 +860,66 @@ mod tests {
         assert_eq!(tree.node(alpha).unwrap().nlink, 4);
         assert_eq!(tree.node(other).unwrap().nlink, 4);
         assert!(tree.node(lookup("search")).is_some());
+    }
+
+    #[test]
+    fn tool_schemas_are_charged_once_and_null_output_schema_is_omitted() {
+        let helper = Path::new("mcpfs");
+        let name = "inspect";
+        let desc = json!({
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "payload": {"type": "string", "description": "x".repeat(2048)}
+                }
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "result": {"type": "string", "description": "y".repeat(2048)}
+                }
+            }
+        });
+
+        let mut measured = Paths::default();
+        let before_entry = measured.bytes.remaining();
+        let entry = measured.tool_entry(name, &desc, helper).unwrap();
+        assert_eq!(measured.bytes.remaining(), before_entry);
+        let expected_entry_cost = size_of::<Entry>() + entry.payload_bytes();
+        let path = vec!["tools".into(), name.into()];
+        let expected_path_cost = path.capacity() * size_of::<String>()
+            + path.iter().map(String::capacity).sum::<usize>()
+            + size_of::<usize>();
+        let expected_total = expected_entry_cost + expected_path_cost;
+        measured.insert(path.clone(), entry).unwrap();
+        assert_eq!(before_entry - measured.bytes.remaining(), expected_total);
+
+        let exact = Paths::default();
+        exact
+            .bytes
+            .charge(exact.bytes.remaining() - expected_total)
+            .unwrap();
+        let mut exact = exact;
+        let entry = exact.tool_entry(name, &desc, helper).unwrap();
+        exact.insert(path.clone(), entry).unwrap();
+        assert_eq!(exact.bytes.remaining(), 0);
+
+        let mut short = Paths::default();
+        short
+            .bytes
+            .charge(short.bytes.remaining() - (expected_total - 1))
+            .unwrap();
+        let entry = short.tool_entry(name, &desc, helper).unwrap();
+        assert!(short.insert(path, entry).is_err());
+
+        let null_output = json!({
+            "inputSchema": {"type": "object"},
+            "outputSchema": null
+        });
+        let null_entry = Paths::default()
+            .tool_entry(name, &null_output, helper)
+            .unwrap();
+        assert!(null_entry.attrs.contains_key("user.mcp.input_schema"));
+        assert!(!null_entry.attrs.contains_key("user.mcp.output_schema"));
     }
 }

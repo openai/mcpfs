@@ -511,7 +511,8 @@ impl<'a> SkillManifests<'a> {
                 _ => bail!("invalid skill file manifest for {uri}"),
             }
             // Only the skill declaring this entry supplies its frontmatter.
-            result.files.get_mut(uri).unwrap().frontmatter = Some(&skill["frontmatter"]);
+            result.files.get_mut(uri).unwrap().frontmatter =
+                skill.get("frontmatter").filter(|value| !value.is_null());
         }
         Ok(result)
     }
@@ -1214,5 +1215,43 @@ mod tests {
                 service.cancel().await.unwrap();
             }
         });
+    }
+
+    #[test]
+    fn omitted_or_null_frontmatter_does_not_emit_frontmatter_attr() {
+        let digest = format!("sha256:{:064}", 0);
+        let omitted_uri = "skill://omitted/SKILL.md";
+        let null_uri = "skill://null/SKILL.md";
+        let skills = [
+            json!({
+                "uri": omitted_uri,
+                "resources": [{"uri": omitted_uri, "digest": digest, "size": 4}],
+            }),
+            json!({
+                "uri": null_uri,
+                "frontmatter": Value::Null,
+                "resources": [{"uri": null_uri, "digest": digest, "size": 4}],
+            }),
+        ];
+        let manifests = SkillManifests::collect(&skills, &CatalogBudget::default()).unwrap();
+        assert!(manifests.files[omitted_uri].frontmatter.is_none());
+        assert!(manifests.files[null_uri].frontmatter.is_none());
+
+        let mut paths = Paths::default();
+        for (uri, file) in manifests.files {
+            project_skill_file(&mut paths, uri, file, None).unwrap();
+        }
+        assert!(
+            !catalog_resource(&paths, omitted_uri)
+                .unwrap()
+                .attrs
+                .contains_key(FRONTMATTER)
+        );
+        assert!(
+            !catalog_resource(&paths, null_uri)
+                .unwrap()
+                .attrs
+                .contains_key(FRONTMATTER)
+        );
     }
 }
