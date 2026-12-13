@@ -126,7 +126,7 @@ fn option_value(name: &str, hint: &str, text: &str) -> Result<Value> {
             || hint.split('|').any(|allowed| {
                 allowed == kind
                     || (allowed == "number" && value.is_number())
-                    || (allowed == "integer" && value.as_f64().is_some_and(|n| n.fract() == 0.0))
+                    || (allowed == "integer" && (value.is_i64() || value.is_u64()))
             })
         {
             return Ok(value);
@@ -159,6 +159,10 @@ fn named_input(fields: &[OsString]) -> Result<Vec<u8>> {
 }
 
 pub fn input(args: &[OsString]) -> Result<Vec<u8>> {
+    input_with(args, || io::stdin().lock())
+}
+
+fn input_with<R: Read>(args: &[OsString], open_stdin: impl FnOnce() -> R) -> Result<Vec<u8>> {
     if args.is_empty() {
         return Ok(b"{}".to_vec());
     }
@@ -173,8 +177,7 @@ pub fn input(args: &[OsString]) -> Result<Vec<u8>> {
     let stdin = default_empty || matches!(args, [arg] if arg == "-");
     let bytes = if stdin {
         let mut bytes = Vec::new();
-        io::stdin()
-            .lock()
+        open_stdin()
             .take(MAX_TOOL_INPUT as u64 + 1)
             .read_to_end(&mut bytes)?;
         bytes
@@ -185,7 +188,7 @@ pub fn input(args: &[OsString]) -> Result<Vec<u8>> {
         arg.as_encoded_bytes().to_vec()
     };
     ensure!(bytes.len() <= MAX_TOOL_INPUT, "tool arguments exceed 8 MiB");
-    if default_empty && bytes.is_empty() {
+    if default_empty && bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(b"{}".to_vec());
     }
     if stdin && bytes.iter().all(u8::is_ascii_whitespace) {

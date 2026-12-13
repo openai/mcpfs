@@ -425,3 +425,58 @@ fn option_analysis_skips_descriptive_text_and_stops_at_its_work_budget() {
     assert_eq!(options.fields["count"], "integer");
     assert!(help::option_types(&schema, 4).is_none());
 }
+
+#[test]
+fn integer_options_reject_floats_and_accept_exact_integers() {
+    assert_eq!(option_value("count", "integer", "42").unwrap(), json!(42));
+    assert_eq!(option_value("count", "integer", "-7").unwrap(), json!(-7));
+    for invalid in ["1.0", "1e20", "1.5"] {
+        let error = option_value("count", "integer", invalid).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("--count expects a JSON value of type integer"),
+            "{invalid}: {error}"
+        );
+    }
+    assert_eq!(
+        option_value("count", "integer|string", "1.0").unwrap(),
+        json!("1.0")
+    );
+    assert_eq!(option_value("amount", "number", "1.0").unwrap(), json!(1.0));
+    assert_eq!(
+        option_value("amount", "number", "1e20").unwrap(),
+        json!(1e20)
+    );
+
+    let field_err = input(&[
+        OsString::from("--fields"),
+        OsString::from("count"),
+        OsString::from("integer"),
+        OsString::from("1.0"),
+    ])
+    .unwrap_err();
+    assert!(field_err.to_string().contains("type integer"));
+}
+
+#[test]
+fn whitespace_only_stdin_defaults_to_empty_object_only_when_allowed() {
+    for raw in [b"".as_slice(), b"\n", b" \t\r\n "] {
+        assert_eq!(
+            input_with(&[OsString::from("--stdin-or-empty")], || io::Cursor::new(
+                raw
+            ))
+            .unwrap(),
+            b"{}"
+        );
+    }
+    assert_eq!(
+        input_with(&[OsString::from("--stdin-or-empty")], || io::Cursor::new(
+            b"{\"ok\":true}"
+        ))
+        .unwrap(),
+        b"{\"ok\":true}"
+    );
+    let err = input_with(&[OsString::from("-")], || io::Cursor::new(b"\n")).unwrap_err();
+    assert!(err.to_string().contains("expected a JSON object on stdin"));
+}

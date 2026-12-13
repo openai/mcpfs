@@ -53,7 +53,8 @@ fn write_row(
                 .as_str()
                 .or_else(|| skill_root.rsplit('/').next());
             description = skill["description"].as_str().or(description);
-            if let Some((parent, _)) = path.rsplit_once('/') {
+            let skill_path = path.strip_suffix("/~value").unwrap_or(path);
+            if let Some((parent, _)) = skill_path.rsplit_once('/') {
                 displayed = parent.rsplit('/').next().unwrap_or(parent);
             }
         }
@@ -174,4 +175,52 @@ pub fn run(script: &Path, args: &[OsString]) -> Result<bool> {
     }
     out.flush()?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::{Paths, add_resource};
+    use serde_json::json;
+
+    #[test]
+    fn relocated_skill_md_indexes_skill_directory_name_instead_of_skill_md() {
+        let mut entry = Entry::resource("skill://demo/SKILL.md", &json!({}));
+        entry.attrs.insert(
+            FRONTMATTER,
+            serde_json::to_vec(&json!({"name": "Custom", "description": "Useful"})).unwrap(),
+        );
+        let mut row = Vec::new();
+        write_row(
+            &mut row,
+            "skills/demo/SKILL.md/~value",
+            "skills",
+            &entry,
+            &CatalogBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&row).unwrap(),
+            "#[\"skills/demo/SKILL.md/~value\",\"demo\\u0000custom\\u0000useful\"]\n"
+        );
+
+        let mut paths = Paths::default();
+        add_resource(
+            &mut paths,
+            "skill://demo/SKILL.md",
+            Entry::resource("skill://demo/SKILL.md", &json!({})),
+        )
+        .unwrap();
+        add_resource(
+            &mut paths,
+            "skill://demo/SKILL.md/notes",
+            Entry::resource("skill://demo/SKILL.md/notes", &json!({})),
+        )
+        .unwrap();
+        let tree = Tree::build(paths).unwrap();
+        let generated = script(Path::new("mcpfs"), &tree, &CatalogBudget::default()).unwrap();
+        let text = std::str::from_utf8(&generated).unwrap();
+        assert!(text.contains("#[\"skills/demo/SKILL.md/~value\",\"demo\"]\n"));
+        assert!(!text.contains("\"skill.md"));
+    }
 }
