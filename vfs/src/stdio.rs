@@ -1,5 +1,6 @@
 use std::io;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
@@ -31,7 +32,7 @@ impl ServiceRole for RawClient {
 pub(crate) struct StdioTransport {
     child: Child,
     transport: AsyncRwTransport<RawClient, ChildStdout, ChildStdin>,
-    catalog: CatalogRequests,
+    catalog: Arc<CatalogRequests>,
 }
 
 impl StdioTransport {
@@ -45,7 +46,7 @@ impl StdioTransport {
         Ok(Self {
             child,
             transport: AsyncRwTransport::new(stdout, stdin),
-            catalog: CatalogRequests::default(),
+            catalog: Arc::default(),
         })
     }
 }
@@ -57,8 +58,17 @@ impl Transport<RoleClient> for StdioTransport {
         &mut self,
         message: ClientJsonRpcMessage,
     ) -> impl Future<Output = io::Result<()>> + Send + 'static {
-        self.catalog.sent(&message);
-        self.transport.send(message)
+        let mut pending = self.catalog.track(&message);
+        let send = self.transport.send(message);
+        async move {
+            let result = send.await;
+            if result.is_ok()
+                && let Some(guard) = pending.as_mut()
+            {
+                guard.disarm();
+            }
+            result
+        }
     }
 
     async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
@@ -79,5 +89,28 @@ impl Transport<RoleClient> for StdioTransport {
             Ok(status) => status.map(|_| ()),
             Err(_) => self.child.kill().await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rmcp::model::{ClientRequest, CustomRequest, RequestId};
+
+    use super::*;
+    use crate::catalog_result::LIST_SKILLS;
+
+    #[tokio::test]
+    async fn failed_send_cancels_pending_catalog_request() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut cmd = Command::new("python3");
+        cmd.arg(root.join("../tests/mcp_server.py")).arg("--modern");
+        let mut transport = StdioTransport::spawn(cmd).unwrap();
+        transport.close().await.unwrap();
+        let message = ClientJsonRpcMessage::request(
+            ClientRequest::CustomRequest(CustomRequest::new(LIST_SKILLS, None)),
+            RequestId::Number(1),
+        );
+        assert!(transport.send(message).await.is_err());
+        assert!(!transport.catalog.pending());
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rmcp::model::{
     ClientJsonRpcMessage, ClientNotification, JsonRpcMessage, RequestId, ServerJsonRpcMessage,
@@ -13,28 +13,83 @@ pub(crate) const RAW_CATALOG: &str = "mcpfs.catalog-result";
 
 pub(crate) type RawMessage = JsonRpcMessage<ServerRequest, Value, ServerNotification>;
 
+fn ids_match(expected: &RequestId, actual: &RequestId) -> bool {
+    expected == actual
+        || matches!(
+            actual,
+            RequestId::String(actual)
+                if actual.parse().is_ok_and(|n| RequestId::Number(n) == *expected)
+        )
+}
+
+#[must_use = "disarm or drop to cancel the tracked catalog request"]
+pub(crate) struct PendingCatalogRequest {
+    catalog: Arc<CatalogRequests>,
+    id: Option<RequestId>,
+}
+
+impl PendingCatalogRequest {
+    pub(crate) fn disarm(&mut self) {
+        self.id = None;
+    }
+
+    pub(crate) fn disarm_if_matches<R, Res, N>(&mut self, message: &JsonRpcMessage<R, Res, N>) {
+        let Some(expected) = &self.id else {
+            return;
+        };
+        let actual = match message {
+            JsonRpcMessage::Response(response) => Some(&response.id),
+            JsonRpcMessage::Error(error) => error.id.as_ref(),
+            _ => None,
+        };
+        if actual.is_some_and(|actual| ids_match(expected, actual)) {
+            self.id = None;
+        }
+    }
+}
+
+impl Drop for PendingCatalogRequest {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.catalog.cancel(&id);
+        }
+    }
+}
+
 /// The SDK decodes results without the request method. Its untagged variants can
 /// accept an extension reply and silently discard fields before discovery sees it.
 #[derive(Default)]
 pub(crate) struct CatalogRequests(Mutex<HashSet<RequestId>>);
 
 impl CatalogRequests {
-    pub(crate) fn sent(&self, message: &ClientJsonRpcMessage) {
+    pub(crate) fn track(
+        self: &Arc<Self>,
+        message: &ClientJsonRpcMessage,
+    ) -> Option<PendingCatalogRequest> {
         match message {
             ClientJsonRpcMessage::Request(request)
                 if matches!(request.request.method(), LIST_SKILLS | READ_DIRECTORY) =>
             {
                 self.0.lock().unwrap().insert(request.id.clone());
+                Some(PendingCatalogRequest {
+                    catalog: Arc::clone(self),
+                    id: Some(request.id.clone()),
+                })
             }
             ClientJsonRpcMessage::Notification(notification)
                 if let ClientNotification::CancelledNotification(cancel) =
                     &notification.notification
                     && let Some(id) = &cancel.params.request_id =>
             {
-                self.0.lock().unwrap().remove(id);
+                self.cancel(id);
+                None
             }
-            _ => {}
+            _ => None,
         }
+    }
+
+    pub(crate) fn cancel(&self, id: &RequestId) {
+        self.0.lock().unwrap().remove(id);
     }
 
     pub(crate) fn pending(&self) -> bool {

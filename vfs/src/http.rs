@@ -17,7 +17,7 @@ use rmcp::transport::streamable_http_client::{
 };
 use sse_stream::SseStream;
 
-use crate::catalog_result::{CatalogRequests, RawMessage};
+use crate::catalog_result::{CatalogRequests, PendingCatalogRequest, RawMessage};
 
 // Match the SDK's stdio frame and SSE event limits.
 const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -45,12 +45,20 @@ impl BoundedHttpClient {
         })
     }
 
-    fn decode(&self, body: &[u8]) -> serde_json::Result<ServerJsonRpcMessage> {
-        if self.catalog.pending() {
+    fn decode(
+        &self,
+        body: &[u8],
+        pending: &mut Option<PendingCatalogRequest>,
+    ) -> serde_json::Result<ServerJsonRpcMessage> {
+        let result = if self.catalog.pending() {
             self.catalog.decode(serde_json::from_slice(body)?)
         } else {
             serde_json::from_slice(body)
+        };
+        if let (Ok(message), Some(guard)) = (&result, pending.as_mut()) {
+            guard.disarm_if_matches(message);
         }
+        result
     }
 
     fn preserve_catalog(&self, stream: BoxedSseResponse) -> BoxedSseResponse {
@@ -169,7 +177,7 @@ impl StreamableHttpClient for BoundedHttpClient {
         if let Some(session_id) = &session_id {
             request = request.header(HEADER_SESSION_ID, session_id.as_ref());
         }
-        self.catalog.sent(&message);
+        let mut pending = self.catalog.track(&message);
         let response = request.json(&message).send().await?;
         let status = response.status();
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
@@ -231,7 +239,7 @@ impl StreamableHttpClient for BoundedHttpClient {
             let body = bounded_body(response, MAX_BODY).await.map_err(|error| {
                 HttpError::UnexpectedServerResponse(format!("HTTP {status}: {error}").into())
             })?;
-            let parsed = self.decode(&body);
+            let parsed = self.decode(&body, &mut pending);
             if let Some(id) = discovery_id {
                 let error = match parsed {
                     Ok(ServerJsonRpcMessage::Error(error)) => error.error,
@@ -258,7 +266,7 @@ impl StreamableHttpClient for BoundedHttpClient {
 
         if is_json {
             let body = bounded_body(response, MAX_BODY).await?;
-            return match self.decode(&body) {
+            return match self.decode(&body, &mut pending) {
                 Ok(message) => Ok(PostResponse::Json(message, response_session)),
                 Err(_) if !expects_reply => Ok(PostResponse::Accepted),
                 Err(error) => Err(HttpError::UnexpectedServerResponse(
@@ -270,6 +278,9 @@ impl StreamableHttpClient for BoundedHttpClient {
             .as_deref()
             .is_some_and(|ty| ty.starts_with(EVENT_STREAM_MIME_TYPE))
         {
+            if let Some(mut guard) = pending.take() {
+                guard.disarm();
+            }
             return Ok(PostResponse::Sse(
                 self.preserve_catalog(bounded_sse(response, max_event_size)),
                 response_session,
@@ -391,11 +402,42 @@ fn bounded_sse(response: Response, limit: usize) -> BoxedSseResponse {
 mod tests {
     use std::time::Duration;
 
-    use rmcp::model::{PingRequest, RequestId};
+    use rmcp::model::{CustomRequest, PingRequest, RequestId};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::catalog_result::LIST_SKILLS;
+
+    fn skills_list_request(id: i64) -> ClientJsonRpcMessage {
+        ClientJsonRpcMessage::request(
+            ClientRequest::CustomRequest(CustomRequest::new(LIST_SKILLS, None)),
+            RequestId::Number(id),
+        )
+    }
+
+    async fn read_http_request(socket: &mut BufReader<tokio::net::TcpStream>) {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+    }
+
+    async fn serve_once(response: String) -> Arc<str> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Arc<str> = format!("http://{}", listener.local_addr().unwrap()).into();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            read_http_request(&mut socket).await;
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        url
+    }
 
     #[tokio::test]
     async fn rejects_advertised_and_streamed_oversize_before_eof() {
@@ -469,5 +511,87 @@ mod tests {
         bytes.observe(b"data: 1\r", 8).unwrap();
         bytes.observe(b"\n\r\ndata: 2\n", 8).unwrap();
         assert!(bytes.observe(b"x", 8).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_and_early_return_posts_clear_pending_catalog_requests() {
+        let client = BoundedHttpClient::new().unwrap();
+
+        // Connection refused / transport failure before any HTTP response.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_url: Arc<str> = format!("http://{}", listener.local_addr().unwrap()).into();
+        drop(listener);
+        assert!(
+            client
+                .post_message(
+                    closed_url,
+                    skills_list_request(1),
+                    None,
+                    None,
+                    HashMap::new()
+                )
+                .await
+                .is_err()
+        );
+        assert!(!client.catalog.pending());
+
+        // Early HTTP error and non-JSON/accepted returns must not leak the RequestId.
+        let cases = [
+            (
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n",
+                None,
+                true,
+            ),
+            (
+                "HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer scope=\"read\"\r\nContent-Length: 0\r\n\r\n",
+                None,
+                true,
+            ),
+            (
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                Some("sess-1"),
+                true,
+            ),
+            (
+                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+                None,
+                false,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\n\r\nnot-json",
+                None,
+                true,
+            ),
+            (
+                &format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                    MAX_BODY + 1
+                ),
+                None,
+                true,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok",
+                None,
+                true,
+            ),
+        ];
+        for (index, (raw_response, session_id, expect_err)) in cases.into_iter().enumerate() {
+            let url = serve_once(raw_response.to_owned()).await;
+            let result = client
+                .post_message(
+                    url,
+                    skills_list_request(index as i64 + 10),
+                    session_id.map(Arc::from),
+                    None,
+                    HashMap::new(),
+                )
+                .await;
+            assert_eq!(result.is_err(), expect_err);
+            assert!(
+                !client.catalog.pending(),
+                "leaked RequestId for case {index}"
+            );
+        }
     }
 }
