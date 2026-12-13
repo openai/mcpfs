@@ -141,9 +141,10 @@ impl Call {
         Ok(bytes)
     }
 
-    fn finish(&mut self, bytes: Vec<u8>, budget: &ByteBudget) -> Result<(), i32> {
+    fn finish(&mut self, mut bytes: Vec<u8>, budget: &ByteBudget) -> Result<(), i32> {
         // The remote call has already run, even if there is no room for its output.
         *self = Self::Done;
+        bytes.shrink_to_fit();
         let permit = budget.reserve(bytes.capacity())?;
         *self = Self::Output {
             bytes,
@@ -443,5 +444,16 @@ mod tests {
         second.append(&frame(b"x"), &budget).unwrap();
         assert!(payload(&first.next().unwrap()).unwrap().is_empty());
         assert!(matches!(first.begin(), Err(libc::EALREADY)));
+    }
+
+    #[test]
+    fn finish_shrinks_overallocated_output_before_reserving_budget() {
+        let budget = Ioctls::with_byte_limit(4).budget;
+        let mut call = Call::Running;
+        let mut bytes = Vec::with_capacity(1024);
+        bytes.extend_from_slice(b"ok");
+        assert!(bytes.capacity() > 4);
+        call.finish(bytes, &budget).unwrap();
+        assert_eq!(payload(&call.next().unwrap()).unwrap(), b"ok");
     }
 }
