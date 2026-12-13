@@ -707,3 +707,70 @@ fn guest_open_capacity_recovers_after_release_and_destroy() -> Result<()> {
     drop(guest);
     daemon.wait_for_disconnect()
 }
+
+#[test]
+fn guest_init_without_destroy_clears_handles_and_budgets() -> Result<()> {
+    let directory = tempfile::Builder::new()
+        .prefix("mcpfs-vu-")
+        .tempdir_in("/tmp")?;
+    let socket = directory.path().join("device.sock");
+    let mut daemon = start_daemon(&socket, directory.path())?;
+    let mut guest = Guest::new(daemon.connect(&socket)?)?;
+    guest.init()?;
+
+    let resource = guest
+        .lookup(ROOT, &["resources", "foo", "a", "large"])?
+        .nodeid;
+    let snapshots = (0..8)
+        .map(|_| guest.open(Opcode::Open, resource))
+        .collect::<Result<Vec<_>>>()?;
+    let err = guest.open(Opcode::Open, resource).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::ENOSPC)
+    );
+
+    let tool = guest.lookup(ROOT, &["tools", "do_stuff"])?.nodeid;
+    let tool_fh = guest.open(Opcode::Open, tool)?;
+    let args = br#"{"foo":7}"#;
+    let mut frame = [0; FRAME];
+    frame[..4].copy_from_slice(&(args.len() as u32).to_le_bytes());
+    frame[4..4 + args.len()].copy_from_slice(args);
+    assert_eq!(guest.ioctl(tool, tool_fh, APPEND, &frame, 0)?.0, 0);
+
+    let script = guest.lookup(ROOT, &["search"])?.nodeid;
+    let _scripts = (9..1024)
+        .map(|_| guest.open(Opcode::Open, script))
+        .collect::<Result<Vec<_>>>()?;
+    let err = guest.open(Opcode::Open, script).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EMFILE)
+    );
+
+    // Simulating an unclean guest reboot/remount: Init without Destroy.
+    guest.init()?;
+
+    let err = guest
+        .read(Opcode::Read, resource, snapshots[0], 0, 1)
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EBADF)
+    );
+    let err = guest.ioctl(tool, tool_fh, RUN, &[], 0).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(libc::EBADF)
+    );
+
+    let _snapshots = (0..8)
+        .map(|_| guest.open(Opcode::Open, resource))
+        .collect::<Result<Vec<_>>>()?;
+    let _scripts = (8..1024)
+        .map(|_| guest.open(Opcode::Open, script))
+        .collect::<Result<Vec<_>>>()?;
+
+    drop(guest);
+    daemon.wait_for_disconnect()
+}

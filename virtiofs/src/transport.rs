@@ -323,6 +323,10 @@ impl Backend {
             // FUSE_BATCH_FORGET completes the descriptor without a reply.
             return Ok(Dispatch::Done(0));
         }
+        if header.opcode == Opcode::Init as u32 {
+            // Clear stale guest state if a remount or reboot skipped FUSE_DESTROY.
+            self.fs.destroy();
+        }
         match self
             .server
             .handle_message(reader, Writer::VirtioFs(writer), None, None)
