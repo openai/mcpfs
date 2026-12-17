@@ -54,7 +54,7 @@ This example uses the public documentation server. [OpenAI Docs MCP](https://dev
 | Local stdio, including authenticated bridges | `stdio:// /tmp/mcp -- program arg1 arg2` |
 | Concrete resource from a template or an unlisted URI | `https://host.example/mcp /tmp/mcp --resource 'records://team/42'` |
 
-For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. Have the server's auth client acquire or refresh the token and remount after replacing it. Stdio launches the supplied argv directly.
+For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. Have the server's auth client acquire or refresh the token and remount after replacing it. Stdio launches the supplied argv directly. Unless you set the environment flags below, that child inherits the mounting process's environment, with bearer-token variables removed.
 
 ### Recommendation
 
@@ -69,9 +69,39 @@ target/release/mcpfs-fusefs mount /tmp/mcp \
   --server local stdio:// --command /path/to/mcp-server
 ```
 
-Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bearer-token-env VAR` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
+Repeat `--server NAME URI` to add a server. Put its `--resource URI`, `--bearer-token-env VAR`, and stdio environment options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
 
 The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
+
+### Limit a stdio server's environment
+
+These flags are opt-in and apply to one stdio server. FUSE and virtio-fs accept them in both the single-server form (before `--`) and the named `--server` form (before `--command`). With none of them set, the child still inherits the parent environment. In every mode, `MCPFS_BEARER_TOKEN` and every `--bearer-token-env` name from the mount are removed, even if an allow or assignment names them.
+
+| Flag | Effect |
+| --- | --- |
+| `--clear-env` | Start from `PATH`, `HOME`, and the locale variables that are set: `LANG`, `LANGUAGE`, `LC_ALL`, `LC_ADDRESS`, `LC_COLLATE`, `LC_CTYPE`, `LC_IDENTIFICATION`, `LC_MEASUREMENT`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NAME`, `LC_NUMERIC`, `LC_PAPER`, `LC_TELEPHONE`, and `LC_TIME`. |
+| `--env-allow NAME` | Copy only these names from the parent. Repeat the flag or separate names with commas (`--env-allow FOO,BAR`). Names must match `[A-Za-z_][A-Za-z0-9_]*`. Combined with `--clear-env`, the allowlist is added to that baseline. |
+| `--env KEY=VALUE` | Set `KEY` to `VALUE`, overriding a copied value. Repeat for each variable. |
+
+```bash
+target/release/mcpfs-fusefs mount stdio:// /tmp/mcp \
+  --clear-env \
+  --env-allow DUMMY_API_KEY \
+  --env MCP_LOG=info \
+  -- python3 /path/to/server.py
+```
+
+```bash
+target/release/mcpfs-fusefs mount /tmp/mcp \
+  --server local stdio:// \
+    --clear-env \
+    --env-allow DUMMY_API_KEY \
+    --env MCP_LOG=info \
+    --command python3 /path/to/server.py \
+  --server docs https://developers.openai.com/mcp
+```
+
+`--env-allow` alone does not keep `PATH` or the locale variables. Add `--clear-env`, or name those variables in the allowlist, when the server needs them. The same flags work on `mcpfs-virtiofs`, with the socket path in place of the mountpoint.
 
 ## Serve a virtio-fs share
 

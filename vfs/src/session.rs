@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::stdio::StdioEnv;
 use crate::{mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
@@ -17,6 +18,7 @@ pub struct Server {
     resources: Vec<String>,
     token_env: Option<String>,
     command: Vec<OsString>,
+    env: StdioEnv,
 }
 
 impl Server {
@@ -29,8 +31,13 @@ impl Server {
             resources: Vec::new(),
             token_env: None,
             command: Vec::new(),
+            env: StdioEnv::default(),
         };
         while !options.is_empty() {
+            if let Some(tail) = server.consume_env(options)? {
+                options = tail;
+                continue;
+            }
             match options {
                 [flag, value, tail @ ..] if flag == "--resource" => {
                     let resource = value.to_str().context("resource URI must be UTF-8")?;
@@ -80,6 +87,45 @@ impl Server {
             }
         }
         Ok(server)
+    }
+
+    /// Parse one stdio environment flag. Returns the unconsumed tail.
+    fn consume_env<'a>(&mut self, options: &'a [OsString]) -> Result<Option<&'a [OsString]>> {
+        let (flag, tail) = match options {
+            [flag, tail @ ..]
+                if flag == "--clear-env" || flag == "--env-allow" || flag == "--env" =>
+            {
+                (flag, tail)
+            }
+            _ => return Ok(None),
+        };
+        ensure!(
+            self.uri == "stdio://",
+            "{} is only valid for stdio://",
+            flag.to_string_lossy()
+        );
+        if flag == "--clear-env" {
+            ensure!(!self.env.clear, "duplicate --clear-env");
+            self.env.clear = true;
+            return Ok(Some(tail));
+        }
+        let Some((value, tail)) = tail.split_first() else {
+            bail!(
+                "{} requires {}",
+                flag.to_string_lossy(),
+                if flag == "--env" {
+                    "KEY=VALUE"
+                } else {
+                    "a name"
+                }
+            );
+        };
+        if flag == "--env-allow" {
+            self.env.allow_list(value)?;
+        } else {
+            self.env.assign(value)?;
+        }
+        Ok(Some(tail))
     }
 
     fn bearer_token(&self) -> Result<Option<String>> {
@@ -136,7 +182,13 @@ async fn start_server(
     paths: tree::Paths,
 ) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
     let label = server.name.as_deref().unwrap_or("MCP server");
-    let connect = mcp::connect(&server.uri, &server.command, token.as_deref(), token_envs);
+    let connect = mcp::connect(
+        &server.uri,
+        &server.command,
+        token.as_deref(),
+        token_envs,
+        &server.env,
+    );
     let service = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
@@ -203,7 +255,8 @@ pub(crate) async fn start_servers(
         .iter()
         .map(Server::bearer_token)
         .collect::<Result<_>>()?;
-    // The transport also removes the legacy global key from stdio children.
+    // Every stdio child drops these names. The transport also removes the legacy
+    // global key, including when --env or --env-allow names it.
     let token_envs: Arc<[String]> = servers
         .iter()
         .filter_map(|server| server.token_env.clone())
@@ -320,8 +373,17 @@ mod tests {
             "--server",
             "local",
             "stdio://",
+            "--clear-env",
             "--resource",
             "file://a",
+            "--env-allow",
+            "FOO, BAR",
+            "--env",
+            "A=1",
+            "--env",
+            "B=2=3",
+            "--env",
+            "A=9",
             "--command",
             "fixture",
             "--flag",
@@ -344,11 +406,21 @@ mod tests {
         assert_eq!(local.uri, "stdio://");
         assert_eq!(local.resources, ["file://a"]);
         assert_eq!(local.command, ["fixture", "--flag", "literal"]);
+        assert!(local.env.clear);
+        assert_eq!(local.env.allow, ["FOO", "BAR"]);
+        assert_eq!(
+            local.env.set,
+            [
+                ("A".into(), OsString::from("9")),
+                ("B".into(), OsString::from("2=3"))
+            ]
+        );
         assert_eq!(remote.name.as_deref(), Some("tools"));
         assert_eq!(remote.uri, "https://example.com/mcp");
         assert_eq!(remote.resources, ["file://b"]);
         assert_eq!(remote.token_env.as_deref(), Some("MCP_REMOTE_TOKEN"));
         assert!(remote.command.is_empty());
+        assert!(!remote.env.filters());
     }
 
     #[test]
@@ -367,6 +439,73 @@ mod tests {
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
         assert_eq!(servers[0].command, ["fixture"]);
+        assert!(!servers[0].env.filters());
+        assert!(servers[0].env.set.is_empty());
+    }
+
+    #[test]
+    fn legacy_mount_accepts_stdio_environment_flags() {
+        let args = [
+            "stdio://",
+            "/mount",
+            "--env-allow",
+            "DUMMY_API_KEY",
+            "--env-allow",
+            "OTHER_SECRET",
+            "--env",
+            "DUMMY_API_KEY=dummy-override",
+            "--clear-env",
+            "--",
+            "fixture",
+            "--flag",
+        ]
+        .map(OsString::from);
+        let (_, servers) = parse_mount(&args).unwrap();
+        assert!(servers[0].env.clear);
+        assert_eq!(servers[0].env.allow, ["DUMMY_API_KEY", "OTHER_SECRET"]);
+        assert_eq!(
+            servers[0].env.set,
+            [("DUMMY_API_KEY".into(), OsString::from("dummy-override"))]
+        );
+        assert_eq!(servers[0].command, ["fixture", "--flag"]);
+    }
+
+    #[test]
+    fn environment_flags_are_rejected_outside_stdio() {
+        for args in [
+            ["https://example.com/mcp", "/mount", "--clear-env"].as_slice(),
+            &[
+                "/mount",
+                "--server",
+                "remote",
+                "https://example.com/mcp",
+                "--env",
+                "A=1",
+            ],
+            &[
+                "/mount",
+                "--server",
+                "remote",
+                "https://example.com/mcp",
+                "--env-allow",
+                "A",
+            ],
+            &["stdio://", "/mount", "--env"],
+            &["stdio://", "/mount", "--env", "NOT_AN_ASSIGNMENT"],
+            &["stdio://", "/mount", "--env-allow"],
+            &["stdio://", "/mount", "--env-allow", "HAS-DASH"],
+            &[
+                "stdio://",
+                "/mount",
+                "--clear-env",
+                "--clear-env",
+                "--",
+                "fixture",
+            ],
+        ] {
+            let args: Vec<_> = args.iter().copied().map(OsString::from).collect();
+            assert!(parse_mount(&args).is_err(), "expected {args:?} to fail");
+        }
     }
 
     #[test]
@@ -388,5 +527,221 @@ mod tests {
                 .to_string()
                 .contains("duplicate server name")
         );
+    }
+
+    fn fixture_command() -> Vec<OsString> {
+        vec![
+            "python3".into(),
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/mcp_server.py")
+                .into(),
+        ]
+    }
+
+    fn parent_env() -> Vec<(OsString, OsString)> {
+        let path = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+        vec![
+            ("PATH".into(), path),
+            ("HOME".into(), "/tmp/mcpfs-test-home".into()),
+            ("LANG".into(), "C".into()),
+            ("TZ".into(), "UTC".into()),
+            ("DUMMY_API_KEY".into(), "dummy-secret".into()),
+            ("OTHER_SECRET".into(), "dummy-other".into()),
+            ("MCPFS_BEARER_TOKEN".into(), "dummy-token".into()),
+            ("SIBLING_TOKEN".into(), "dummy-sibling".into()),
+        ]
+    }
+
+    fn mount_with(form: &str, flags: &[&str]) -> Vec<OsString> {
+        let mut args = Vec::new();
+        match form {
+            "legacy" => {
+                args.extend(["stdio://".into(), "/mount".into()]);
+                args.extend(flags.iter().copied().map(OsString::from));
+                args.push("--".into());
+            }
+            "named" => {
+                args.extend([
+                    "/mount".into(),
+                    "--server".into(),
+                    "local".into(),
+                    "stdio://".into(),
+                ]);
+                args.extend(flags.iter().copied().map(OsString::from));
+                args.push("--command".into());
+            }
+            "named-with-http" => {
+                args.extend([
+                    "/mount".into(),
+                    "--server".into(),
+                    "remote".into(),
+                    "https://example.com/mcp".into(),
+                    "--bearer-token-env".into(),
+                    "SIBLING_TOKEN".into(),
+                    "--server".into(),
+                    "local".into(),
+                    "stdio://".into(),
+                ]);
+                args.extend(flags.iter().copied().map(OsString::from));
+                args.push("--command".into());
+            }
+            _ => panic!("unknown mount form"),
+        }
+        args.extend(fixture_command());
+        args
+    }
+
+    async fn spawn_fixture(
+        form: &str,
+        flags: &[&str],
+        parent: Option<Vec<(OsString, OsString)>>,
+    ) -> mcp::Session {
+        let args = mount_with(form, flags);
+        let (_, servers) = parse_mount(&args).unwrap();
+        let token_envs: Vec<_> = servers
+            .iter()
+            .filter_map(|server| server.token_env.clone())
+            .collect();
+        let server = servers
+            .into_iter()
+            .find(|server| server.uri == "stdio://")
+            .unwrap();
+        if let Some(parent) = parent {
+            mcp::connect_with_parent(
+                &server.uri,
+                &server.command,
+                None,
+                &token_envs,
+                &server.env,
+                parent,
+            )
+            .await
+            .unwrap()
+        } else {
+            mcp::connect(&server.uri, &server.command, None, &token_envs, &server.env)
+                .await
+                .unwrap()
+        }
+    }
+
+    async fn read_env(service: &mcp::Session, name: &str) -> serde_json::Value {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("name".into(), serde_json::Value::String(name.into()));
+        let output = mcp::call(service.peer(), "get-env", arguments)
+            .await
+            .unwrap();
+        assert_eq!(output.status, crate::ToolStatus::Json);
+        serde_json::from_slice(&output.bytes).unwrap()
+    }
+
+    fn assert_env(value: &serde_json::Value, present: bool, expected: &str) {
+        assert_eq!(
+            value["present"],
+            serde_json::Value::Bool(present),
+            "{value}"
+        );
+        assert_eq!(
+            value["value"],
+            serde_json::Value::String(expected.into()),
+            "{value}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdio_environment_flags_reach_the_python_fixture() {
+        let parent = parent_env();
+        let path = parent[0].1.to_str().unwrap().to_owned();
+
+        let service = spawn_fixture("legacy", &["--clear-env"], Some(parent.clone())).await;
+        assert_env(&read_env(&service, "DUMMY_API_KEY").await, false, "");
+        assert_env(&read_env(&service, "OTHER_SECRET").await, false, "");
+        assert_env(&read_env(&service, "TZ").await, false, "");
+        assert_env(&read_env(&service, "MCPFS_BEARER_TOKEN").await, false, "");
+        assert_env(&read_env(&service, "SIBLING_TOKEN").await, false, "");
+        assert_env(
+            &read_env(&service, "HOME").await,
+            true,
+            "/tmp/mcpfs-test-home",
+        );
+        assert_env(&read_env(&service, "LANG").await, true, "C");
+        assert_env(&read_env(&service, "PATH").await, true, &path);
+        service.cancel().await.unwrap();
+
+        let service = spawn_fixture(
+            "named",
+            &[
+                "--env-allow",
+                "DUMMY_API_KEY,OTHER_SECRET,MCPFS_BEARER_TOKEN",
+            ],
+            Some(parent.clone()),
+        )
+        .await;
+        assert_env(
+            &read_env(&service, "DUMMY_API_KEY").await,
+            true,
+            "dummy-secret",
+        );
+        assert_env(
+            &read_env(&service, "OTHER_SECRET").await,
+            true,
+            "dummy-other",
+        );
+        assert_env(&read_env(&service, "PATH").await, false, "");
+        assert_env(&read_env(&service, "HOME").await, false, "");
+        assert_env(&read_env(&service, "MCPFS_BEARER_TOKEN").await, false, "");
+        service.cancel().await.unwrap();
+
+        let service = spawn_fixture(
+            "named",
+            &[
+                "--env",
+                "DUMMY_API_KEY=dummy-override",
+                "--env",
+                "MCPFS_BEARER_TOKEN=dummy-token",
+            ],
+            None,
+        )
+        .await;
+        assert_env(
+            &read_env(&service, "DUMMY_API_KEY").await,
+            true,
+            "dummy-override",
+        );
+        assert_env(&read_env(&service, "MCPFS_BEARER_TOKEN").await, false, "");
+        if std::env::var_os("PATH").is_some() {
+            assert_eq!(
+                read_env(&service, "PATH").await["present"],
+                serde_json::Value::Bool(true)
+            );
+        }
+        service.cancel().await.unwrap();
+
+        let service = spawn_fixture(
+            "named-with-http",
+            &[
+                "--clear-env",
+                "--env-allow",
+                "OTHER_SECRET,SIBLING_TOKEN",
+                "--env",
+                "DUMMY_API_KEY=dummy-override",
+            ],
+            Some(parent),
+        )
+        .await;
+        assert_env(
+            &read_env(&service, "DUMMY_API_KEY").await,
+            true,
+            "dummy-override",
+        );
+        assert_env(
+            &read_env(&service, "OTHER_SECRET").await,
+            true,
+            "dummy-other",
+        );
+        assert_env(&read_env(&service, "SIBLING_TOKEN").await, false, "");
+        assert_env(&read_env(&service, "TZ").await, false, "");
+        assert_env(&read_env(&service, "MCPFS_BEARER_TOKEN").await, false, "");
+        assert_env(&read_env(&service, "PATH").await, true, &path);
+        service.cancel().await.unwrap();
     }
 }

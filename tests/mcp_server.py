@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -39,6 +40,11 @@ SCHEMA = {
         "pretty": {"type": "boolean"},
     },
 }
+GET_ENV_SCHEMA = {
+    "type": "object",
+    "properties": {"name": {"type": "string", "description": "Environment variable name."}},
+    "required": ["name"],
+}
 RESULTS = {
     "null": {"structuredContent": None, "content": [{"type": "text", "text": "fallback"}]},
     "string": {
@@ -72,6 +78,14 @@ EXTENSION_META = (
     {"_meta": {"fixture.example/discovery": True}} if "--extension-meta" in sys.argv else {}
 )
 READS = Counter()
+
+
+def input_schema(name):
+    if name == "bad/tool":
+        return {"type": "object", "properties": {}}
+    if name == "get-env":
+        return GET_ENV_SCHEMA
+    return SCHEMA
 
 
 def resource(uri, **extra):
@@ -184,7 +198,7 @@ def dispatch(method, params):
         names = (
             ["do_stuff"]
             if not params.get("cursor")
-            else ["bad/tool", "lookup", "fail", "rpc_error", "result_format"]
+            else ["bad/tool", "lookup", "fail", "rpc_error", "result_format", "get-env"]
         )
         if FIXTURE_NAME and params.get("cursor"):
             names.append(f"{FIXTURE_NAME}_only")
@@ -193,14 +207,18 @@ def dispatch(method, params):
             "tools": [
                 {
                     "name": name,
-                    "description": "Return the arguments",
-                    "inputSchema": {"type": "object", "properties": {}}
-                    if name == "bad/tool"
-                    else SCHEMA,
-                    **({"outputSchema": SCHEMA} if name != "result_format" else {}),
+                    "description": "Read one environment variable"
+                    if name == "get-env"
+                    else "Return the arguments",
+                    "inputSchema": input_schema(name),
+                    **(
+                        {"outputSchema": SCHEMA}
+                        if name not in {"result_format", "get-env"}
+                        else {}
+                    ),
                     **(
                         {"annotations": {"readOnlyHint": True}}
-                        if name in {"lookup", "fail", "rpc_error"}
+                        if name in {"lookup", "fail", "rpc_error", "get-env"}
                         else {}
                     ),
                 }
@@ -252,6 +270,18 @@ def dispatch(method, params):
         if name == "rpc_error":
             raise KeyError("tool rpc error")
         arguments = params["arguments"]
+        if name == "get-env":
+            key = arguments["name"]
+            value = os.environ.get(key)
+            return {
+                "resultType": "complete",
+                "content": [{"type": "text", "text": "" if value is None else value}],
+                "structuredContent": {
+                    "name": key,
+                    "present": value is not None,
+                    "value": "" if value is None else value,
+                },
+            }
         if name == "result_format":
             return {"resultType": "complete", **RESULTS[arguments["value"]]}
         text = f"{FIXTURE_NAME}:{name}" if FIXTURE_NAME else name

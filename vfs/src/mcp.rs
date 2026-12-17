@@ -30,7 +30,7 @@ use tokio::time::{Instant, sleep, timeout};
 use crate::cache::{self, Cache, Data, FetchTime, ReadInterests};
 use crate::catalog_budget::CatalogBudget;
 use crate::catalog_result::{LIST_SKILLS, RAW_CATALOG, READ_DIRECTORY};
-use crate::stdio::StdioTransport;
+use crate::stdio::{StdioEnv, StdioTransport, apply_stdio_env, plan_stdio_env};
 use crate::tree::{
     DESCRIPTION, Entry, FRONTMATTER, Kind, MIME, NAME, Paths, Resource, Tree, add_resource,
     add_skill_file, component, uri_path,
@@ -284,6 +284,39 @@ pub(crate) async fn connect(
     command: &[OsString],
     bearer_token: Option<&str>,
     token_envs: &[String],
+    stdio_env: &StdioEnv,
+) -> Result<Session> {
+    open_session(uri, command, bearer_token, token_envs, stdio_env, None).await
+}
+
+/// Connect a stdio server using `parent` instead of the process environment.
+#[cfg(test)]
+pub(crate) async fn connect_with_parent(
+    uri: &str,
+    command: &[OsString],
+    bearer_token: Option<&str>,
+    token_envs: &[String],
+    stdio_env: &StdioEnv,
+    parent: Vec<(OsString, OsString)>,
+) -> Result<Session> {
+    open_session(
+        uri,
+        command,
+        bearer_token,
+        token_envs,
+        stdio_env,
+        Some(parent),
+    )
+    .await
+}
+
+async fn open_session(
+    uri: &str,
+    command: &[OsString],
+    bearer_token: Option<&str>,
+    token_envs: &[String],
+    stdio_env: &StdioEnv,
+    parent: Option<Vec<(OsString, OsString)>>,
 ) -> Result<Session> {
     let cache = Cache::default();
     let mode = ClientLifecycleMode::Auto {
@@ -296,12 +329,17 @@ pub(crate) async fn connect(
             .context("stdio:// requires -- PROGRAM [ARGS...]")?;
         let mut cmd = tokio::process::Command::new(exe);
         // A sibling's startup failure can drop the handshake future.
-        cmd.args(args)
-            .env_remove("MCPFS_BEARER_TOKEN")
-            .kill_on_drop(true);
-        for name in token_envs {
-            cmd.env_remove(name);
-        }
+        cmd.args(args).kill_on_drop(true);
+        // Unfiltered mounts inherit the live environment. Only a filtered mount
+        // needs a snapshot, so the default spawn stays a removal list.
+        let parent = if let Some(parent) = parent {
+            parent
+        } else if stdio_env.filters() {
+            std::env::vars_os().collect()
+        } else {
+            Vec::new()
+        };
+        apply_stdio_env(&mut cmd, &plan_stdio_env(stdio_env, parent, token_envs));
         let transport = StdioTransport::spawn(cmd)?;
         return Ok(timeout(TIMEOUT, cache.serve_with_lifecycle(transport, mode)).await??);
     }
@@ -830,6 +868,15 @@ mod tests {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader, Lines};
     use tokio::process::{Child, ChildStdout, Command};
+
+    async fn connect(
+        uri: &str,
+        command: &[OsString],
+        bearer_token: Option<&str>,
+        token_envs: &[String],
+    ) -> Result<Session> {
+        super::connect(uri, command, bearer_token, token_envs, &StdioEnv::default()).await
+    }
 
     fn server_command(mode: &str) -> Vec<OsString> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

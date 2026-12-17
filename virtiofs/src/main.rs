@@ -25,7 +25,11 @@ const USAGE: &str = "Usage:
 
 Use the existing mcpfs mount options with a Unix socket path in place of the
 mountpoint. PATH is the absolute path to the mcpfs helper inside the guest.
-UID and GID default to the daemon's effective user and group IDs.";
+UID and GID default to the daemon's effective user and group IDs.
+Stdio servers accept --clear-env, repeatable --env-allow NAME (commas allowed),
+and repeatable --env KEY=VALUE before -- or --command. Without those flags the
+child inherits the parent's environment. Bearer-token variables, including
+MCPFS_BEARER_TOKEN, are always removed.";
 
 const OPEN_LIMITS: OpenLimits = OpenLimits {
     handles: 1024,

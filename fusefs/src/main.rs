@@ -9,10 +9,17 @@ use mcpfs_vfs::{Vfs, parse_mount};
 use tokio::runtime::Runtime;
 
 const USAGE: &str = "\
-mcpfs-fusefs mount SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]
-mcpfs-fusefs mount MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--command PROGRAM ARG...] [--server NAME URI ...]...
+mcpfs-fusefs mount SERVER_URI MOUNTPOINT [--resource URI]... [--clear-env] [--env-allow NAME[,NAME]...]... [--env KEY=VALUE]... [-- PROGRAM ARG...]
+mcpfs-fusefs mount MOUNTPOINT --server NAME URI [--resource URI]... [--bearer-token-env VAR] [--clear-env] [--env-allow NAME[,NAME]...]... [--env KEY=VALUE]... [--command PROGRAM ARG...] [--server NAME URI ...]...
 
-In a named mount, --command consumes arguments up to the next --server.";
+In a named mount, --command consumes arguments up to the next --server.
+Stdio environment flags belong to that server and must appear before -- or --command.
+With none set, the child inherits the parent environment. --clear-env keeps only
+PATH, HOME, and the locale variables (LANG, LANGUAGE, and the standard LC_* categories).
+--env-allow passes through only the named variables, plus that baseline when
+--clear-env is also set. Repeat it or separate names with commas. --env sets
+KEY=VALUE and may be repeated. Bearer-token variables, including
+MCPFS_BEARER_TOKEN, are removed in every mode.";
 
 fn mount(args: &[OsString]) -> Result<bool> {
     let (mountpoint, servers) = parse_mount(args)?;
