@@ -425,3 +425,29 @@ fn option_analysis_skips_descriptive_text_and_stops_at_its_work_budget() {
     assert_eq!(options.fields["count"], "integer");
     assert!(help::option_types(&schema, 4).is_none());
 }
+
+#[test]
+fn help_shows_behavior_hints_only_when_the_server_supplies_them() {
+    let mut desc = descriptor();
+    let help = |desc: &Value| String::from_utf8(shell(desc, &["--help"]).stdout).unwrap();
+    let plain = help(&desc);
+    for absent in [Value::Null, json!({}), json!({"title": "Pick"})] {
+        desc["annotations"] = absent;
+        assert_eq!(help(&desc), plain);
+    }
+    // A long title must not cost the page its schemas.
+    desc["annotations"] = json!({
+        "title": "x".repeat(HELP_LIMIT),
+        "destructiveHint": true,
+        "readOnlyHint": false
+    });
+    let expected = r#"
+BEHAVIOR HINTS
+  Declared by the server. mcpfs does not verify them.
+  readOnlyHint  false
+  destructiveHint  true
+
+SYNOPSIS
+"#;
+    assert_eq!(help(&desc), plain.replacen("\nSYNOPSIS\n", expected, 1));
+}

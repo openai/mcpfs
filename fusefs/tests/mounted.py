@@ -89,6 +89,10 @@ def check(root, call_log, request_log):
     assert os.access(tool, os.X_OK) and not os.access(skill, os.X_OK)
     assert json.loads(os.getxattr(tool, "user.mcp.input_schema"))["type"] == "object"
     assert os.getxattr(tool, "user.mcp.output_schema") == os.getxattr(tool, "user.mcp.input_schema")
+    assert "user.mcp.annotations" not in os.listxattr(tool)
+    lookup = tool.with_name("lookup")
+    assert json.loads(os.getxattr(lookup, "user.mcp.annotations")) == {"readOnlyHint": True}
+    assert b"#   readOnlyHint  true\n" in lookup.read_bytes()
     check_tool_cli(tool, call_log)
     check_tool_results(tool.with_name("result_format"))
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
