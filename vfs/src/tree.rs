@@ -229,6 +229,14 @@ impl Paths {
         if let Some(schema) = desc.get("outputSchema") {
             attrs.insert("user.mcp.output_schema", self.json_bytes(schema)?);
         }
+        if let Some(annotations) = desc["annotations"].as_object()
+            && !annotations.is_empty()
+        {
+            attrs.insert(
+                "user.mcp.annotations",
+                self.json_bytes(&desc["annotations"])?,
+            );
+        }
         if let Some(text) = desc["description"].as_str() {
             attrs.insert(DESCRIPTION, text.as_bytes().to_vec());
         }

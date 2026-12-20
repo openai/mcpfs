@@ -404,6 +404,15 @@ fn schema(
     Ok(())
 }
 
+// Only these booleans reach the page, so a long title cannot crowd out the
+// schemas. The xattr has the full object.
+const HINTS: [&str; 4] = [
+    "readOnlyHint",
+    "destructiveHint",
+    "idempotentHint",
+    "openWorldHint",
+];
+
 pub(super) fn write_header(
     bytes: &mut Vec<u8>,
     name: &str,
@@ -467,6 +476,17 @@ fn render(
     line(out, 2, &visible(name))?;
     out.write_str("\nDESCRIPTION\n")?;
     line(out, 2, description)?;
+    let hints = &desc["annotations"];
+    let mut hints = HINTS
+        .iter()
+        .filter_map(|name| Some((name, hints[name].as_bool()?)))
+        .peekable();
+    if hints.peek().is_some() {
+        out.write_str("\nBEHAVIOR HINTS\n  Declared by the server. mcpfs does not verify them.\n")?;
+        for (name, value) in hints {
+            writeln!(out, "  {name}  {value}")?;
+        }
+    }
     writeln!(out, "\nSYNOPSIS\n  {command} --help")?;
     if default_empty {
         writeln!(out, "  {command} [--pretty]")?;

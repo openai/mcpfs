@@ -122,7 +122,7 @@ tools/do_stuff
 
 - **Resources** use cached bytes on open when available. A text response becomes UTF-8, a blob becomes its decoded bytes, and a multipart reply becomes a JSON array preserving the individual content blocks. An open fd keeps a consistent copy across seeks and partial reads. Until a file is opened, its size comes from the listing, or is zero if the server supplied none.
 - **Skills** use the [MCP Skills extension](https://skills.extensions.modelcontextprotocol.io/). The driver follows paginated manifests, verifies advertised SHA-256 digests and sizes on open, and enumerates dynamic skills through `resources/directory/read` where available. Listed `skill://` resources are also visible under `skills/`. An extension-declared skill with another URI scheme lives at `skills/~scheme/<scheme>/…`. All skill files are ordinary, non-executable data.
-- **Tools** are executable Bash scripts. Open one as text to read its name, description, and schemas in comments above the executable logic. Pass `--help` to print that information. Invocations write their result to stdout. A tool error, protocol error, or invalid input yields a nonzero exit.
+- **Tools** are executable Bash scripts. Open one as text to read its name, description, behavior hints, and schemas in comments above the executable logic. Pass `--help` to print that information. Behavior hints are the server's own MCP tool annotations, such as `readOnlyHint` and `destructiveHint`. mcpfs shows them but does not verify or enforce them. Invocations write their result to stdout. A tool error, protocol error, or invalid input yields a nonzero exit.
 - **Names** preserve URI scheme, authority, and slash-separated path. Unsafe bytes, a literal percent or tilde, and dot segments use uppercase percent encoding. Empty components use `~empty`. Non-hierarchical URIs use `~opaque`. Query strings and fragments stay on the final component after `~suffix`. If a resource is also a parent (e.g. `foo://a/b` and `foo://a/b/c`), its own bytes live at `resources/foo/a/b/~value`. Overlong components and paths use SHA-256 names. The original URI and tool name are available as xattrs.
 - **Discovery** runs once per server and follows pagination. Each of `resources/`, `skills/`, and `tools/` appears when it contains an entry. Remount to refresh names. Repeat `--resource URI` for concrete template instances. Prompts, sampling, interactive elicitation, and interactive OAuth flows have no filesystem mapping.
 
@@ -181,6 +181,7 @@ Every tool invocation sends a separate MCP request. A tool call clears its serve
 | `user.mcp.mime_type` | Advertised MIME, updated by a read response when supplied |
 | `user.mcp.name`, `user.mcp.description` | Advertised tool or resource name and optional description |
 | `user.mcp.input_schema`, `user.mcp.output_schema` | JSON schemas; output schema when advertised |
+| `user.mcp.annotations` | Tool annotations as JSON, when advertised |
 | `user.mcp.frontmatter`, `user.mcp.digest` | Advertised skill entry metadata and per-file digest, where supplied |
 
 `getfattr -d -m '^user\.mcp\.' PATH` lists metadata. Linux limits individual xattrs to 64 KiB.
