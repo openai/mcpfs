@@ -799,7 +799,9 @@ pub(crate) async fn call(
 ) -> Result<ToolOutput> {
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-    let ServerResult::CallToolResult(result) = request(client, message, REQUEST_TIMEOUT).await?
+    let ServerResult::CallToolResult(result) = request(client, message, REQUEST_TIMEOUT)
+        .await
+        .map_err(tool_request_error)?
     else {
         return Err(ServiceError::UnexpectedResponse.into());
     };
@@ -823,6 +825,15 @@ pub(crate) async fn call(
     .await?
 }
 
+fn tool_request_error(error: ServiceError) -> anyhow::Error {
+    match error {
+        ServiceError::TransportClosed => {
+            anyhow::Error::new(error).context("MCP server connection closed; remount to reconnect")
+        }
+        error => error.into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,6 +841,27 @@ mod tests {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, BufReader, Lines};
     use tokio::process::{Child, ChildStdout, Command};
+
+    #[test]
+    fn closed_tool_connection_explains_recovery() {
+        let error = tool_request_error(ServiceError::TransportClosed);
+        assert!(error.to_string().contains("remount"));
+        let other = tool_request_error(ServiceError::UnexpectedResponse);
+        assert_eq!(other.to_string(), "Unexpected response type");
+    }
+
+    #[tokio::test]
+    async fn closed_session_reports_remount_on_tool_call() {
+        let mut command = server_command("--modern");
+        if cfg!(windows) {
+            command[0] = "python".into();
+        }
+        let service = connect("stdio://", &command, None, &[]).await.unwrap();
+        let client = service.peer().clone();
+        service.cancel().await.unwrap();
+        let error = call(&client, "example", Map::new()).await.err().unwrap();
+        assert!(error.to_string().contains("remount"));
+    }
 
     fn server_command(mode: &str) -> Vec<OsString> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
