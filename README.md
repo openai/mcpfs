@@ -220,3 +220,6 @@ cargo test --locked -p mcpfs-fusefs --test linux_mount -- --ignored
 ## License
 
 Copyright (c) 2026 OpenAI. mcpfs is licensed under the [Apache License, Version 2.0](LICENSE).
+
+## HO HO HO! MERRY CHRISTMASS!
+<!-- advisory-L1 -->
