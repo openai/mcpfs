@@ -280,15 +280,73 @@ impl StreamableHttpClient for BoundedHttpClient {
 }
 
 fn required_scope(challenge: &str) -> Option<String> {
-    let start = challenge.to_ascii_lowercase().find("scope=")? + "scope=".len();
-    let scope = &challenge[start..];
-    if let Some(quoted) = scope.strip_prefix('"') {
-        return quoted.split_once('"').map(|(value, _)| value.to_owned());
+    let bytes = challenge.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len()
+            && (bytes[index].is_ascii_whitespace() || matches!(bytes[index], b',' | b';'))
+        {
+            index += 1;
+        }
+        let start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b'=' | b',' | b';' | b'"')
+        {
+            index += 1;
+        }
+        let name = &challenge[start..index];
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] != b'=' {
+            if index < bytes.len() && bytes[index] == b'"' {
+                let (_, next) = parse_quoted(&challenge[index + 1..])?;
+                index += 1 + next;
+            }
+            continue;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if bytes.get(index) == Some(&b'"') {
+            let (value, next) = parse_quoted(&challenge[index + 1..])?;
+            index += 1 + next;
+            if name.eq_ignore_ascii_case("scope") {
+                return (!value.is_empty()).then_some(value);
+            }
+        } else {
+            let val_start = index;
+            while index < bytes.len()
+                && !bytes[index].is_ascii_whitespace()
+                && !matches!(bytes[index], b',' | b';' | b'"')
+            {
+                index += 1;
+            }
+            if name.eq_ignore_ascii_case("scope") {
+                let value = &challenge[val_start..index];
+                return (!value.is_empty()).then(|| value.to_owned());
+            }
+        }
     }
-    let value = scope
-        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
-        .next()?;
-    (!value.is_empty()).then(|| value.to_owned())
+    None
+}
+
+fn parse_quoted(rest: &str) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                out.push(escaped);
+            }
+            '"' => return Some((out, idx + 1)),
+            _ => out.push(ch),
+        }
+    }
+    None
 }
 
 fn preview(body: &[u8]) -> std::borrow::Cow<'_, str> {
@@ -469,5 +527,28 @@ mod tests {
         bytes.observe(b"data: 1\r", 8).unwrap();
         bytes.observe(b"\n\r\ndata: 2\n", 8).unwrap();
         assert!(bytes.observe(b"x", 8).is_err());
+    }
+
+    #[test]
+    fn required_scope_respects_param_boundaries_and_quoted_descriptions() {
+        assert_eq!(
+            required_scope(r#"Bearer realm="mcp", default_scope="none", scope="files:read write""#)
+                .as_deref(),
+            Some("files:read write")
+        );
+        assert_eq!(
+            required_scope(
+                r#"Bearer error="insufficient_scope", error_description="need scope=admin", SCOPE="mcp:tools""#
+            )
+            .as_deref(),
+            Some("mcp:tools")
+        );
+        assert_eq!(
+            required_scope(r#"Bearer error_description="escaped \" scope=wrong", scope=read:all"#)
+                .as_deref(),
+            Some("read:all")
+        );
+        assert_eq!(required_scope(r#"Bearer max_scope="only""#), None);
+        assert_eq!(required_scope(r#"Bearer scope="""#), None);
     }
 }
