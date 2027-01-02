@@ -1,12 +1,14 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 
+use crate::cache::Cache;
 use crate::{mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
@@ -16,6 +18,7 @@ pub struct Server {
     uri: String,
     resources: Vec<String>,
     token_env: Option<String>,
+    reconnect_stdio: bool,
     command: Vec<OsString>,
 }
 
@@ -28,6 +31,7 @@ impl Server {
             uri,
             resources: Vec::new(),
             token_env: None,
+            reconnect_stdio: false,
             command: Vec::new(),
         };
         while !options.is_empty() {
@@ -35,6 +39,15 @@ impl Server {
                 [flag, value, tail @ ..] if flag == "--resource" => {
                     let resource = value.to_str().context("resource URI must be UTF-8")?;
                     server.resources.push(resource.into());
+                    options = tail;
+                }
+                [flag, tail @ ..] if flag == "--reconnect-stdio" => {
+                    ensure!(
+                        server.uri == "stdio://",
+                        "--reconnect-stdio is only valid for stdio://"
+                    );
+                    ensure!(!server.reconnect_stdio, "duplicate --reconnect-stdio");
+                    server.reconnect_stdio = true;
                     options = tail;
                 }
                 [flag, value, tail @ ..]
@@ -122,6 +135,88 @@ pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>)> {
     }
 }
 
+struct StdioReconnect {
+    command: Vec<OsString>,
+    token_envs: Arc<[String]>,
+}
+
+pub(crate) struct BackendSlot {
+    session: RwLock<Option<mcp::Session>>,
+    reconnect: Option<StdioReconnect>,
+    reconnect_lock: Mutex<()>,
+    shutting_down: AtomicBool,
+}
+
+impl BackendSlot {
+    fn new(session: mcp::Session, reconnect: Option<StdioReconnect>) -> Arc<Self> {
+        Arc::new(Self {
+            session: RwLock::new(Some(session)),
+            reconnect,
+            reconnect_lock: Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn current(&self) -> Option<(mcp::Client, Cache)> {
+        self.session
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|session| (session.peer().clone(), session.service().clone()))
+    }
+
+    pub(crate) fn can_reconnect(&self) -> bool {
+        self.reconnect.is_some()
+    }
+
+    fn watch_resources(&self) {
+        if let Some(session) = self.session.read().unwrap().as_ref() {
+            mcp::watch_resources(session);
+        }
+    }
+
+    pub(crate) async fn ensure_connected(&self) -> Result<(mcp::Client, Cache)> {
+        if let Some((client, cache)) = self.current()
+            && !client.is_transport_closed()
+        {
+            return Ok((client, cache));
+        }
+        let Some(cfg) = &self.reconnect else {
+            return self.current().ok_or_else(|| anyhow!("MCP session closed"));
+        };
+        let _guard = self.reconnect_lock.lock().await;
+        ensure!(
+            !self.shutting_down.load(Ordering::Acquire),
+            "MCP session is shutting down"
+        );
+        if let Some((client, cache)) = self.current()
+            && !client.is_transport_closed()
+        {
+            return Ok((client, cache));
+        }
+        let session = mcp::connect("stdio://", &cfg.command, None, &cfg.token_envs)
+            .await
+            .context("reconnecting stdio MCP server")?;
+        mcp::watch_resources(&session);
+        let pair = (session.peer().clone(), session.service().clone());
+        let old = self.session.write().unwrap().replace(session);
+        if let Some(old) = old {
+            let _ = old.cancel().await;
+        }
+        Ok(pair)
+    }
+
+    async fn shutdown(self: Arc<Self>) -> Result<()> {
+        self.shutting_down.store(true, Ordering::Release);
+        let _guard = self.reconnect_lock.lock().await;
+        let session = self.session.write().unwrap().take();
+        if let Some(session) = session {
+            session.cancel().await?;
+        }
+        Ok(())
+    }
+}
+
 struct StartupFailure {
     error: anyhow::Error,
     service: Option<Box<mcp::Session>>,
@@ -130,13 +225,13 @@ struct StartupFailure {
 async fn start_server(
     server: Server,
     token: Option<String>,
-    token_envs: &[String],
+    token_envs: Arc<[String]>,
     mut cancelled: watch::Receiver<()>,
     helper: &Path,
     paths: tree::Paths,
-) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
+) -> Result<(Option<String>, tree::Tree, Arc<BackendSlot>), StartupFailure> {
     let label = server.name.as_deref().unwrap_or("MCP server");
-    let connect = mcp::connect(&server.uri, &server.command, token.as_deref(), token_envs);
+    let connect = mcp::connect(&server.uri, &server.command, token.as_deref(), &token_envs);
     let service = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
@@ -159,7 +254,13 @@ async fn start_server(
         result = discover => result.with_context(|| format!("discovering {label}")),
     };
     match tree {
-        Ok(tree) => Ok((server.name, tree, service)),
+        Ok(tree) => {
+            let reconnect = server.reconnect_stdio.then_some(StdioReconnect {
+                command: server.command,
+                token_envs,
+            });
+            Ok((server.name, tree, BackendSlot::new(service, reconnect)))
+        }
         Err(error) => Err(StartupFailure {
             error,
             service: Some(Box::new(service)),
@@ -168,15 +269,15 @@ async fn start_server(
 }
 
 /// Keeps the MCP clients and their resource watchers alive for a mounted VFS.
-pub struct Sessions(pub(crate) Vec<mcp::Session>);
+pub struct Sessions(pub(crate) Vec<Arc<BackendSlot>>);
 
 impl Sessions {
     pub async fn shutdown(self) -> Result<()> {
-        stop_servers(self.0).await
+        stop_slots(self.0).await
     }
 }
 
-async fn stop_servers(services: Vec<mcp::Session>) -> Result<()> {
+async fn stop_sessions(services: Vec<mcp::Session>) -> Result<()> {
     let mut pending = JoinSet::new();
     for service in services {
         pending.spawn(service.cancel());
@@ -184,6 +285,18 @@ async fn stop_servers(services: Vec<mcp::Session>) -> Result<()> {
     let mut stopped = Ok(());
     while let Some(result) = pending.join_next().await {
         stopped = stopped.and(result.and_then(|result| result).map(|_| ()));
+    }
+    stopped.context("closing MCP sessions")
+}
+
+async fn stop_slots(slots: Vec<Arc<BackendSlot>>) -> Result<()> {
+    let mut pending = JoinSet::new();
+    for slot in slots {
+        pending.spawn(slot.shutdown());
+    }
+    let mut stopped = Ok(());
+    while let Some(result) = pending.join_next().await {
+        stopped = stopped.and(result.map_err(anyhow::Error::from).and_then(|r| r));
     }
     stopped.context("closing MCP sessions")
 }
@@ -218,7 +331,7 @@ pub(crate) async fn start_servers(
         pending.spawn(async move {
             (
                 index,
-                start_server(server, token, &token_envs, cancelled, &helper, paths).await,
+                start_server(server, token, token_envs, cancelled, &helper, paths).await,
             )
         });
     }
@@ -243,15 +356,15 @@ pub(crate) async fn start_servers(
         }
     }
     if let Some(error) = failure {
-        incomplete.extend(started.into_iter().map(|(_, (_, _, service))| service));
-        let _ = stop_servers(incomplete).await;
+        let _ = stop_sessions(incomplete).await;
+        let _ = stop_slots(started.into_iter().map(|(_, (_, _, slot))| slot).collect()).await;
         return Err(error);
     }
     // The merged tree records each backend by its position in the services slice.
     started.sort_unstable_by_key(|(index, _)| *index);
-    let (mut catalogs, services): (Vec<_>, Vec<_>) = started
+    let (mut catalogs, slots): (Vec<_>, Vec<_>) = started
         .into_iter()
-        .map(|(_, (name, tree, service))| ((name, tree), service))
+        .map(|(_, (name, tree, slot))| ((name, tree), slot))
         .unzip();
     let tree = if catalogs.len() == 1 && catalogs[0].0.is_none() {
         Ok(catalogs.pop().unwrap().1)
@@ -269,13 +382,13 @@ pub(crate) async fn start_servers(
     });
     match tree {
         Ok(tree) => {
-            for service in &services {
-                mcp::watch_resources(service);
+            for slot in &slots {
+                slot.watch_resources();
             }
-            Ok((tree, Sessions(services)))
+            Ok((tree, Sessions(slots)))
         }
         Err(error) => {
-            let _ = stop_servers(services).await;
+            let _ = stop_slots(slots).await;
             Err(error)
         }
     }
@@ -322,6 +435,7 @@ mod tests {
             "stdio://",
             "--resource",
             "file://a",
+            "--reconnect-stdio",
             "--command",
             "fixture",
             "--flag",
@@ -343,11 +457,13 @@ mod tests {
         assert_eq!(local.name.as_deref(), Some("local"));
         assert_eq!(local.uri, "stdio://");
         assert_eq!(local.resources, ["file://a"]);
+        assert!(local.reconnect_stdio);
         assert_eq!(local.command, ["fixture", "--flag", "literal"]);
         assert_eq!(remote.name.as_deref(), Some("tools"));
         assert_eq!(remote.uri, "https://example.com/mcp");
         assert_eq!(remote.resources, ["file://b"]);
         assert_eq!(remote.token_env.as_deref(), Some("MCP_REMOTE_TOKEN"));
+        assert!(!remote.reconnect_stdio);
         assert!(remote.command.is_empty());
     }
 
@@ -358,6 +474,7 @@ mod tests {
             "/mount",
             "--resource",
             "file://a",
+            "--reconnect-stdio",
             "--",
             "fixture",
         ]
@@ -366,7 +483,36 @@ mod tests {
         assert_eq!(mountpoint, Path::new("/mount"));
         assert_eq!(servers[0].name, None);
         assert_eq!(servers[0].resources, ["file://a"]);
+        assert!(servers[0].reconnect_stdio);
         assert_eq!(servers[0].command, ["fixture"]);
+    }
+
+    #[test]
+    fn reconnect_stdio_rejects_http_and_duplicates() {
+        let http = ["https://example.com/mcp", "/mount", "--reconnect-stdio"].map(OsString::from);
+        assert!(
+            parse_mount(&http)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("only valid for stdio://")
+        );
+        let dup = [
+            "stdio://",
+            "/mount",
+            "--reconnect-stdio",
+            "--reconnect-stdio",
+            "--",
+            "fixture",
+        ]
+        .map(OsString::from);
+        assert!(
+            parse_mount(&dup)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("duplicate --reconnect-stdio")
+        );
     }
 
     #[test]

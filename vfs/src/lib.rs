@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::cache::{Cache, FetchTime};
+use crate::cache::FetchTime;
 use crate::tree::{Kind, MIME, Node, Tree};
 
 pub use search::run as search_script;
@@ -185,15 +185,10 @@ impl Handles {
     }
 }
 
-struct Backend {
-    client: mcp::Client,
-    cache: Cache,
-}
-
 /// A frozen MCP namespace with live clients, cached resource reads and open handles.
 pub struct Vfs {
     tree: Tree,
-    backends: Vec<Backend>,
+    backends: Vec<Arc<session::BackendSlot>>,
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
     next: AtomicU64,
@@ -221,14 +216,7 @@ impl Vfs {
             None
         };
         let (tree, sessions) = session::start_servers(servers, helper).await?;
-        let backends = sessions
-            .0
-            .iter()
-            .map(|service| Backend {
-                client: service.peer().clone(),
-                cache: service.service().clone(),
-            })
-            .collect();
+        let backends = sessions.0.clone();
         let vfs = Self {
             tree,
             backends,
@@ -340,14 +328,30 @@ impl Vfs {
             Kind::Search(script) => (script.clone(), None),
             Kind::Resource(resource) => {
                 let backend = &self.backends[node.server];
-                let data = backend
-                    .cache
-                    .read(&backend.client, resource)
-                    .await
-                    .map_err(|e| {
+                let (client, cache) = backend.ensure_connected().await.map_err(|e| {
+                    eprintln!("mcpfs: resources/read: {e:#}");
+                    FsError::Io
+                })?;
+                let data = match cache.read(&client, resource).await {
+                    Ok(data) => data,
+                    Err(first_err) if backend.can_reconnect() && client.is_transport_closed() => {
+                        let (new_client, new_cache) =
+                            backend.ensure_connected().await.map_err(|e| {
+                                eprintln!("mcpfs: resources/read: {e:#}");
+                                FsError::Io
+                            })?;
+                        new_cache.read(&new_client, resource).await.map_err(|e| {
+                            eprintln!(
+                                "mcpfs: resources/read: {e:#} (after reconnect from {first_err:#})"
+                            );
+                            FsError::Io
+                        })?
+                    }
+                    Err(e) => {
                         eprintln!("mcpfs: resources/read: {e:#}");
-                        FsError::Io
-                    })?;
+                        return Err(FsError::Io);
+                    }
+                };
                 (data.bytes, Some((data.mime, data.digest, data.fetched)))
             }
         };
@@ -495,12 +499,31 @@ impl Vfs {
             return Err(FsError::NotTool);
         };
         let backend = &self.backends[node.server];
-        let result = mcp::call(&backend.client, &tool.name, arguments).await;
+        let (client, cache) = match backend.ensure_connected().await {
+            Ok(pair) => pair,
+            Err(error) => {
+                return Ok(ToolOutput {
+                    bytes: serde_json::to_vec(&json!({"error": {"message": error.to_string()}}))
+                        .unwrap(),
+                    status: ToolStatus::Error,
+                });
+            }
+        };
+        let result = mcp::call(&client, &tool.name, arguments).await;
         // A failed tool call may also have changed remote state.
-        backend.cache.clear();
-        Ok(result.unwrap_or_else(|error| ToolOutput {
-            bytes: serde_json::to_vec(&json!({"error": {"message": error.to_string()}})).unwrap(),
-            status: ToolStatus::Error,
+        cache.clear();
+        Ok(result.unwrap_or_else(|error| {
+            let message = if backend.can_reconnect() && client.is_transport_closed() {
+                format!(
+                    "{error} (stdio server exited; it will reconnect on the next call, this call was not replayed)"
+                )
+            } else {
+                error.to_string()
+            };
+            ToolOutput {
+                bytes: serde_json::to_vec(&json!({"error": {"message": message}})).unwrap(),
+                status: ToolStatus::Error,
+            }
         }))
     }
 }
