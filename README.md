@@ -52,9 +52,10 @@ This example uses the public documentation server. [OpenAI Docs MCP](https://dev
 | --- | --- |
 | Streamable HTTP, including request-scoped SSE | `https://host.example/mcp /tmp/mcp` |
 | Local stdio, including authenticated bridges | `stdio:// /tmp/mcp -- program arg1 arg2` |
+| Auto-respawn exited stdio servers (opt-in) | `stdio:// /tmp/mcp --reconnect-stdio -- program arg1 arg2` |
 | Concrete resource from a template or an unlisted URI | `https://host.example/mcp /tmp/mcp --resource 'records://team/42'` |
 
-For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. Have the server's auth client acquire or refresh the token and remount after replacing it. Stdio launches the supplied argv directly.
+For the single-server syntax above, set `MCPFS_BEARER_TOKEN` in the mounting process's environment for an HTTP bearer token. Have the server's auth client acquire or refresh the token and remount after replacing it. Stdio launches the supplied argv directly. With `--reconnect-stdio`, an exited stdio child is respawned on the next call or resource read without automatically replaying a tool call that was already dispatched.
 
 ### Recommendation
 
@@ -66,10 +67,10 @@ Use an `https://` endpoint whenever you supply a bearer token, whether through `
 mkdir -p /tmp/mcp
 target/release/mcpfs-fusefs mount /tmp/mcp \
   --server docs https://developers.openai.com/mcp \
-  --server local stdio:// --command /path/to/mcp-server
+  --server local stdio:// --reconnect-stdio --command /path/to/mcp-server
 ```
 
-Repeat `--server NAME URI` to add a server. Put its `--resource URI` and `--bearer-token-env VAR` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
+Repeat `--server NAME URI` to add a server. Put its `--resource URI`, `--reconnect-stdio`, and `--bearer-token-env VAR` options before `--command`. For stdio, `--command` takes the program and its arguments up to the next `--server`. In a named mount, HTTP bearer tokens come from each server's explicit `--bearer-token-env` option.
 
 The example exposes `docs/tools/` and the namespaces provided by `local/`. The mount also provides merged `tools/`, `resources/`, and `skills/` directories wherever there are entries. Unique names keep their paths. If two servers both have a tool named `search`, the merged directory exposes `tools/docs:search` and `tools/local:search`. Resources collide at the same relative path. Skill directory collisions receive the prefix on the directory, so each skill keeps its own `SKILL.md` and supporting files. A server named `search`, `tools`, `resources`, or `skills` gets a `~server-` prefix on its top-level directory.
 
