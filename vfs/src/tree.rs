@@ -452,10 +452,21 @@ impl Tree {
                     }),
             );
         }
+        enum Origin {
+            Dir(u64),
+            Value(u64),
+        }
+
+        impl From<u64> for Origin {
+            fn from(ino: u64) -> Self {
+                Self::Dir(ino)
+            }
+        }
+
         for namespace in NAMESPACES {
             let origins: Vec<_> = roots
                 .iter()
-                .filter_map(|&root| tree.node(root)?.child(namespace))
+                .filter_map(|&root| tree.node(root)?.child(namespace).map(Origin::Dir))
                 .collect();
             if origins.is_empty() {
                 continue;
@@ -463,8 +474,8 @@ impl Tree {
             let root = tree.add_node(ROOT, namespace.into(), Entry::default())?;
             let mut pending = vec![(root, origins)];
             while let Some((parent, origins)) = pending.pop() {
-                if let [origin] = origins.as_slice() {
-                    let origin = (origin - ROOT) as usize;
+                if let [Origin::Dir(origin)] = origins.as_slice() {
+                    let origin = (*origin - ROOT) as usize;
                     for index in 0..tree.nodes[origin].children.len() {
                         let (name, ino) = tree.nodes[origin].children[index].clone();
                         tree.add_alias(parent, name, &[ino], &mut pending)?;
@@ -473,19 +484,38 @@ impl Tree {
                 }
                 let mut children = BTreeMap::<String, Vec<u64>>::new();
                 for origin in origins {
-                    for (name, ino) in &tree.nodes[(origin - ROOT) as usize].children {
-                        children.entry(name.clone()).or_default().push(*ino);
+                    match origin {
+                        Origin::Dir(origin) => {
+                            for (name, ino) in &tree.nodes[(origin - ROOT) as usize].children {
+                                children.entry(name.clone()).or_default().push(*ino);
+                            }
+                        }
+                        Origin::Value(ino) => {
+                            children.entry("~value".into()).or_default().push(ino);
+                        }
                     }
                 }
                 for (name, origins) in children {
-                    let conflict = origins.len() > 1
-                        && origins.iter().any(|&ino| {
-                            let node = &tree.nodes[(ino - ROOT) as usize];
-                            !node.is_directory()
-                                || node.entry.attrs.contains_key(URI)
-                                || (namespace == "skills" && node.child("SKILL.md").is_some())
-                        });
-                    if conflict {
+                    let has_explicit_dir = origins.iter().any(|&ino| {
+                        let node = &tree.nodes[(ino - ROOT) as usize];
+                        node.is_directory()
+                            && (node.entry.attrs.contains_key(URI)
+                                || (namespace == "skills" && node.child("SKILL.md").is_some()))
+                    });
+                    let (dirs, leaves): (Vec<u64>, Vec<u64>) = origins
+                        .iter()
+                        .copied()
+                        .partition(|&ino| tree.nodes[(ino - ROOT) as usize].is_directory());
+                    if !has_explicit_dir && !dirs.is_empty() && !leaves.is_empty() {
+                        let child = tree.add_node(parent, name, Entry::default())?;
+                        pending.push((
+                            child,
+                            dirs.into_iter()
+                                .map(Origin::Dir)
+                                .chain(leaves.into_iter().map(Origin::Value))
+                                .collect(),
+                        ));
+                    } else if origins.len() > 1 && (has_explicit_dir || !leaves.is_empty()) {
                         for ino in origins {
                             let label = &labels[tree.nodes[(ino - ROOT) as usize].server];
                             let name = bounded(format!("{label}:{name}"));
@@ -546,20 +576,23 @@ impl Tree {
         Ok(())
     }
 
-    fn add_alias(
+    fn add_alias<T>(
         &mut self,
         parent: u64,
         name: String,
         origins: &[u64],
-        pending: &mut Vec<(u64, Vec<u64>)>,
-    ) -> Result<()> {
+        pending: &mut Vec<(u64, Vec<T>)>,
+    ) -> Result<()>
+    where
+        T: From<u64>,
+    {
         // Multiple non-conflicting origins are structural directories.
         let child = match origins {
             [one] => self.link_entry(parent, name, *one)?,
             _ => self.add_node(parent, name, Entry::default())?,
         };
         if self.nodes[(child - ROOT) as usize].is_directory() {
-            pending.push((child, origins.to_vec()));
+            pending.push((child, origins.iter().copied().map(T::from).collect()));
         }
         Ok(())
     }
@@ -851,5 +884,88 @@ mod tests {
         assert_eq!(tree.node(alpha).unwrap().nlink, 4);
         assert_eq!(tree.node(other).unwrap().nlink, 4);
         assert!(tree.node(lookup("search")).is_some());
+    }
+
+    #[test]
+    fn merged_parent_leaf_relocates_to_value_and_preserves_unique_child_paths() {
+        let mut servers = Paths::for_mount(2, true).unwrap();
+        let mut alpha = servers.remove(0);
+        let mut beta = servers.remove(0);
+        add_resource(
+            &mut alpha,
+            "foo://a",
+            Entry::resource("foo://a", &json!({"size": 10})),
+        )
+        .unwrap();
+        add_resource(
+            &mut beta,
+            "foo://a/b",
+            Entry::resource("foo://a/b", &json!({"size": 20})),
+        )
+        .unwrap();
+        let tree = Tree::merge(vec![
+            ("alpha".into(), Tree::build(alpha).unwrap()),
+            ("beta".into(), Tree::build(beta).unwrap()),
+        ])
+        .unwrap();
+        assert_eq!(
+            inode_at(&tree, "resources/foo/a/~value"),
+            inode_at(&tree, "alpha/resources/foo/a")
+        );
+        assert_eq!(
+            inode_at(&tree, "resources/foo/a/b"),
+            inode_at(&tree, "beta/resources/foo/a/b")
+        );
+
+        let mut servers = Paths::for_mount(2, true).unwrap();
+        let mut alpha = servers.remove(0);
+        let mut beta = servers.remove(0);
+        add_resource(
+            &mut alpha,
+            "foo://a",
+            Entry::resource("foo://a", &json!({"size": 10})),
+        )
+        .unwrap();
+        add_resource(
+            &mut beta,
+            "foo://a",
+            Entry::resource("foo://a", &json!({"size": 15})),
+        )
+        .unwrap();
+        add_resource(
+            &mut beta,
+            "foo://a/b",
+            Entry::resource("foo://a/b", &json!({"size": 20})),
+        )
+        .unwrap();
+        let mut tree = Tree::merge(vec![
+            ("alpha".into(), Tree::build(alpha).unwrap()),
+            ("beta".into(), Tree::build(beta).unwrap()),
+        ])
+        .unwrap();
+        assert_eq!(
+            inode_at(&tree, "resources/foo/a/alpha:~value"),
+            inode_at(&tree, "alpha/resources/foo/a")
+        );
+        assert_eq!(
+            inode_at(&tree, "resources/foo/a/beta:~value"),
+            inode_at(&tree, "beta/resources/foo/a/~value")
+        );
+        assert_eq!(
+            inode_at(&tree, "resources/foo/a/b"),
+            inode_at(&tree, "beta/resources/foo/a/b")
+        );
+        tree.add_search(Path::new("mcpfs")).unwrap();
+        let Kind::Search(index) = &tree.node(inode_at(&tree, "search")).unwrap().entry.kind else {
+            unreachable!()
+        };
+        let index = std::str::from_utf8(index).unwrap();
+        for path in [
+            "resources/foo/a/alpha:~value",
+            "resources/foo/a/beta:~value",
+            "resources/foo/a/b",
+        ] {
+            assert!(index.contains(&format!("#[\"{path}\",")));
+        }
     }
 }
