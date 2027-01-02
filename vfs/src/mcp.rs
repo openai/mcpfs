@@ -517,21 +517,27 @@ impl<'a> SkillManifests<'a> {
     }
 }
 
+fn merge_listed_resource(mut listed: Entry, has_size: bool, existing: Option<&Entry>) -> Entry {
+    if let Some(existing) = existing {
+        for (key, bytes) in &existing.attrs {
+            listed.attrs.entry(key).or_insert_with(|| bytes.clone());
+        }
+        if !has_size && !matches!(listed.kind, Kind::Directory) {
+            listed.size = existing.size;
+        }
+    }
+    listed
+}
+
 fn project_skill_file(
     paths: &mut Paths,
     uri: &str,
     file: SkillFile<'_>,
-    directory_entry: Option<Entry>,
+    directory_entry: Option<(Entry, bool)>,
 ) -> Result<()> {
     let catalog_entry = catalog_resource(paths, uri);
     let mut entry = match (directory_entry, catalog_entry) {
-        (Some(mut listed), Some(existing)) => {
-            for (key, bytes) in &existing.attrs {
-                listed.attrs.entry(key).or_insert_with(|| bytes.clone());
-            }
-            listed
-        }
-        (Some(listed), None) => listed,
+        (Some((listed, has_size)), existing) => merge_listed_resource(listed, has_size, existing),
         (None, Some(existing)) => existing.clone(),
         (None, None) => Entry::resource(uri, file.descriptor),
     };
@@ -649,14 +655,19 @@ async fn read_skill_tree(
                 }
                 paths.bytes.charge(uri_storage(uri))?;
                 seen.insert(uri.to_owned());
+                let has_size = desc["size"].as_u64().is_some();
                 let entry = Entry::resource(uri, &desc);
                 if matches!(entry.kind, Kind::Directory) {
                     paths.bytes.charge(uri_storage(uri))?;
                     dirs.push(uri.to_owned());
                 }
                 match manifests.remove(uri) {
-                    Some(file) => project_skill_file(paths, uri, file, Some(entry))?,
-                    None => add_skill_file(paths, uri, entry)?,
+                    Some(file) => project_skill_file(paths, uri, file, Some((entry, has_size)))?,
+                    None => {
+                        let entry =
+                            merge_listed_resource(entry, has_size, catalog_resource(paths, uri));
+                        add_skill_file(paths, uri, entry)?;
+                    }
                 }
             }
         }
@@ -1186,6 +1197,55 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("skill manifest omits"));
+    }
+
+    #[tokio::test]
+    async fn dynamic_skill_directory_preserves_listed_resource_metadata_and_size() {
+        let service = connect("stdio://", &server_command("--modern"), None, &[])
+            .await
+            .unwrap();
+        let client = service.peer();
+        let mut paths = Paths::default();
+        let skill_uri = "skill://live/SKILL.md";
+        let child_uri = "skill://live/refs/today";
+        add_resource(
+            &mut paths,
+            skill_uri,
+            Entry::resource(
+                skill_uri,
+                &json!({"description": "Listed skill entry", "size": 21}),
+            ),
+        )
+        .unwrap();
+        add_resource(
+            &mut paths,
+            child_uri,
+            Entry::resource(
+                child_uri,
+                &json!({
+                    "name": "Today Reference",
+                    "description": "Daily operational runbook",
+                    "mimeType": "text/plain",
+                    "size": 25,
+                }),
+            ),
+        )
+        .unwrap();
+        let dynamic = json!({
+            "uri": skill_uri,
+            "frontmatter": {"name": "live", "description": "Dynamic skill"},
+            "resources": "dynamic",
+        });
+        add_skills(client, &mut paths, &[dynamic], true)
+            .await
+            .unwrap();
+        let child = catalog_resource(&paths, child_uri).unwrap();
+        assert_eq!(child.attrs[NAME], b"today");
+        assert_eq!(child.attrs[DESCRIPTION], b"Daily operational runbook");
+        assert_eq!(child.attrs[MIME], b"text/plain");
+        assert_eq!(child.size, 25);
+        assert_eq!(catalog_resource(&paths, skill_uri).unwrap().size, 21);
+        service.cancel().await.unwrap();
     }
 
     #[test]
